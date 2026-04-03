@@ -6,8 +6,8 @@ A real-time security monitoring tool for GitHub organizations. It watches for ne
 
 ## What It Does
 
-- **Mode 1 — Full Scan**: Shallow-clones every repo in an org and runs all scanners
-- **Mode 2 — Real-time Watch**: Polls for new commits every 60s (GitHub API minimum), downloads only changed files, scans them, and alerts instantly
+- **Default**: Polls for new commits every 60s (GitHub API minimum), downloads only changed files, scans them, and alerts instantly
+- **`--scan` flag**: Shallow-clones every repo in an org and runs all scanners as a one-time full scan
 
 Alerts include the exact file, line number, CVE ID, and a direct GitHub link to the finding.
 
