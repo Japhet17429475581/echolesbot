@@ -76,7 +76,7 @@ go install github.com/damit5/gitdorks_go@latest
 
 **1. Clone the repo**
 ```bash
-git clone https://github.com/youruser/githawk.git
+git clone https://github.com/Priyansh-01/Githawk.git
 cd githawk
 ```
 
