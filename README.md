@@ -7,7 +7,7 @@ A real-time security monitoring tool for GitHub organizations. It watches for ne
 ## What It Does
 
 - **Default**: Polls for new commits every 60s (GitHub API minimum), downloads only changed files, scans them, and alerts instantly
-- **`--scan` flag**: Shallow-clones up to 50 repos in an org and runs all scanners as a one-time full scan *(repo limit will increase in future updates)*
+- **`--scan` flag**: Shallow-clones repos in an org and runs all scanners as a one-time full scan
 
 Alerts include the exact file, line number, CVE ID, and a direct GitHub link to the finding.
 
@@ -252,6 +252,7 @@ Both are optional — if not set, alerts are skipped silently. You can use one o
 ## Limitations
 
 - Works with **GitHub Organizations** only (not personal accounts)
+- `--scan` mode scans up to **50 repositories** per run *(limit will increase in future updates)*
 - GitDorks scanner uses GitHub Search API — rate limited to ~10 searches/minute
 - Real-time mode only sees events from the last ~300 events (GitHub API limit)
 - Requires all external tools installed and in PATH — missing tools are silently skipped
