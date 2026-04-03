@@ -1,0 +1,19 @@
+# Secrets
+config/secrets.env
+
+# Cache (runtime generated — keep folder, ignore contents)
+cache/*.json
+__pycache__/
+*.pyc
+*.pyo
+*.log
+
+# Cloned repos (downloaded at runtime)
+repos/
+
+# Large binary & archives
+bin/
+*.tar.gz
+
+# Virtual env
+venv/

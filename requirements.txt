@@ -1,0 +1,4 @@
+requests
+GitPython
+python-dotenv
+discord-webhook
