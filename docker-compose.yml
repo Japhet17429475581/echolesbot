@@ -1,0 +1,22 @@
+services:
+  bot:
+    build:
+      context: .
+    image: echolesbot:local
+    container_name: echolesbot
+    restart: unless-stopped
+    init: true
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN must be set in the host environment}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      SCAN_TIMEOUT_SECONDS: ${SCAN_TIMEOUT_SECONDS:-1800}
+      TRUFFLEHOG_BIN: ${TRUFFLEHOG_BIN:-trufflehog}
+      RESULTS_DIR: ${RESULTS_DIR:-/app/results}
+      STATE_DIR: ${STATE_DIR:-/app/state}
+    volumes:
+      - results:/app/results
+      - state:/app/state
+
+volumes:
+  results:
+  state:

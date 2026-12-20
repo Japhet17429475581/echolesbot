@@ -88,7 +88,7 @@ export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
 ## Быстрый старт
 
 ```bash
-git clone <URL_ВАШЕГО_ФОРКА> githawk
+git clone https://github.com/Japhet17429475581/echolesbot.git githawk
 cd githawk
 
 python3 -m venv .venv
@@ -131,6 +131,38 @@ python bot.py
 
 Поля `Raw`, `Redacted`, `RawV2`, `Secret`, `ExtraData` и `StructuredData` не сохраняются. Префикс ключа тоже является чувствительной информацией, поэтому каталоги `results/` и `state/` должны быть доступны только пользователю сервиса (`chmod 700 results state`).
 
+## Запуск в Docker
+
+`Dockerfile` собирает образ Python 3.12 с Git и готовым TruffleHog внутри контейнера. Это самый простой способ, если бот уже работает в Docker или на хостинге с перезапуском контейнера.
+
+```bash
+export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
+
+# Опционально
+export GITHUB_TOKEN='github_classic_pat'
+
+docker compose up -d --build
+docker compose ps
+docker compose logs -f
+```
+
+`docker-compose.yml` передаёт переменные из окружения хоста и не требует `.env`-файла. Каталоги `/app/results` и `/app/state` вынесены в volumes `results` и `state`, поэтому JSON-результаты и Telegram offset сохраняются между перезапусками контейнера.
+
+Без Compose:
+
+```bash
+docker build -t echolesbot .
+docker run -d \
+  --name echolesbot \
+  --restart unless-stopped \
+  --init \
+  -e TELEGRAM_BOT_TOKEN \
+  -e GITHUB_TOKEN \
+  -v echolesbot_results:/app/results \
+  -v echolesbot_state:/app/state \
+  echolesbot
+```
+
 ## Запуск через systemd на VPS
 
 Пример unit-файла: `deploy/githawk-bot.service`. Он рассчитан на каталог `/opt/githawk/app` и пользователя `githawk`.
@@ -150,8 +182,7 @@ sudo useradd --system --create-home --shell /usr/sbin/nologin githawk
 sudo install -d -o githawk -g githawk /opt/githawk
 
 sudo -u githawk git clone \
-  --branch custom-telegram-scanner \
-  https://github.com/<USER>/Githawk.git \
+  https://github.com/Japhet17429475581/echolesbot.git \
   /opt/githawk/app
 
 cd /opt/githawk/app
@@ -171,6 +202,35 @@ sudo journalctl -u githawk-bot -f
 Сервис должен получить `TELEGRAM_BOT_TOKEN` из окружения, настроенного на хосте. `GITHUB_TOKEN` можно добавить при необходимости. Приложение не создаёт и не читает `.env`. Если systemd на хосте не передаёт эти переменные автоматически, добавь их штатным для твоего хоста способом, например через `Environment=` в drop-in `systemctl edit githawk-bot`; значения остаются в конфигурации хоста и не попадают в репозиторий.
 
 Логи содержат только имена репозиториев, статусы и типы ошибок. Токены и сырые ключи туда не записываются.
+
+## Ошибка «TruffleHog не найден в PATH»
+
+Это означает, что процесс бота не видит бинарник `trufflehog`. `pip install -r requirements.txt` его не устанавливает. Если процесс падает сразу после старта и логи повторяются, процесс-менеджер просто перезапускает упавший бот.
+
+Для запуска без Docker установи бинарник на хосте:
+
+```bash
+curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh \
+  | sudo sh -s -- -b /usr/local/bin
+
+command -v trufflehog
+trufflehog --version
+sudo systemctl restart githawk-bot
+```
+
+Если сервис всё ещё не видит бинарник, задай абсолютный путь в его окружении:
+
+```bash
+export TRUFFLEHOG_BIN=/usr/local/bin/trufflehog
+```
+
+Для Docker установка на хосте не поможет: бинарник должен быть внутри образа. В этом репозитории он уже копируется из официального образа TruffleHog в `/usr/local/bin/trufflehog`. Пересобери контейнер:
+
+```bash
+docker compose build --no-cache
+docker compose up -d
+docker compose logs -f
+```
 
 ## Проверка
 
