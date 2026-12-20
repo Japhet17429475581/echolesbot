@@ -5,11 +5,11 @@ from datetime import datetime, timezone, timedelta
 GITHUB_API = "https://api.github.com"
 
 
-def get_org_repos(org, max_repos=100, active_days=90):
+def get_org_repos(org, max_repos=None, active_days=90):
     """
     Fetch org repos sorted by most recently pushed.
     Skips repos with no activity in the last `active_days` days.
-    Caps at `max_repos` to keep scan time reasonable.
+    If `max_repos` is set, caps the result; by default there is no repository limit.
     """
     headers = {}
     token = os.getenv("GITHUB_TOKEN")
@@ -20,7 +20,7 @@ def get_org_repos(org, max_repos=100, active_days=90):
     repos = []
     page = 1
 
-    while len(repos) < max_repos:
+    while max_repos is None or len(repos) < max_repos:
         r = requests.get(
             f"{GITHUB_API}/orgs/{org}/repos",
             headers=headers,
@@ -50,7 +50,7 @@ def get_org_repos(org, max_repos=100, active_days=90):
                 "pushed_at": pushed,
             })
 
-            if len(repos) >= max_repos:
+            if max_repos is not None and len(repos) >= max_repos:
                 break
 
         page += 1

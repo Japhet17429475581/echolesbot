@@ -6,6 +6,7 @@ from collections import defaultdict
 from dotenv import load_dotenv
 from discord_webhook import DiscordWebhook
 from core.risk_engine import classify
+from utils.secrets import mask_secret
 
 load_dotenv("config/secrets.env")
 
@@ -80,7 +81,8 @@ def _extract_finding_info(tool: str, item) -> str:
 
     if tool in ("TRUFFLEHOG", "GITLEAKS"):
         rule = item.get("DetectorName", item.get("RuleID", "secret"))
-        credential = item.get("Raw", item.get("Secret", ""))
+        masked = item.get("_masked_secret")
+        credential = masked if masked is not None else mask_secret(item.get("Raw", item.get("Secret", "")))
         label = item.get("_label", "UNVERIFIED")
         label_icon = "✅ VERIFIED" if label == "VERIFIED" else "❓ UNVERIFIED"
         cred_line = f"\n    🔓 `{credential}`" if credential else ""
@@ -99,8 +101,8 @@ def _extract_finding_info(tool: str, item) -> str:
         return f"🔎 `{query}` — {count} result(s)\n    🔗 {url}"
 
     if tool == "DETECT_SECRETS":
-        raw = item.get("raw", "")
-        raw_line = f"\n    🔓 `{raw}`" if raw else ""
+        raw_value = item.get("raw", "")
+        raw_line = f"\n    🔓 `{mask_secret(raw_value)}`" if raw_value else ""
         return f"🔑 {item.get('type', 'secret')} (line {item.get('line', '?')}){raw_line}"
 
     if tool == "SEMGREP":

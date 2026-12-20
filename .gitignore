@@ -1,5 +1,11 @@
 # Secrets
 config/secrets.env
+.env
+repos.txt
+
+# Fork runtime data
+results/
+state/
 
 # Cache (runtime generated — keep folder, ignore contents)
 cache/*.json

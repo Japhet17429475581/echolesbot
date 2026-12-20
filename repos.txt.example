@@ -1,0 +1,3 @@
+# Один HTTPS-URL GitHub-репозитория на строку.
+# Пустые строки и комментарии игнорируются.
+https://github.com/OWNER/REPOSITORY

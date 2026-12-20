@@ -1,258 +1,151 @@
-# GitHawk
+# GitHawk Verified Scanner — Telegram-форк
 
-A real-time security monitoring tool for GitHub organizations. It watches for new commits, scans changed files using 10 security tools, and sends alerts to Discord and Telegram when secrets, vulnerabilities, or misconfigurations are found.
+Лёгкий Telegram-бот на Python 3.10+, который читает список GitHub-репозиториев из `repos.txt`, проверяет их через TruffleHog и присылает только подтверждённые (`verified`) находки. Бот работает через long polling и не требует публичного HTTPS-домена.
 
----
+## Что изменено относительно GitHawk
 
-## What It Does
+- Список репозиториев формируется из `repos.txt` (`bot.py`, `core/repo_list.py`) вместо перечисления репозиториев GitHub-организации.
+- Искусственного лимита на число репозиториев нет. Лимит `max_repos` в legacy-модуле `core/github_repos.py` отключён по умолчанию.
+- TruffleHog запускается отдельно для каждого URL командой:
 
-- **Default**: Polls for new commits every 60s (GitHub API minimum), downloads only changed files, scans them, and alerts instantly
-- **`--scan` flag**: Shallow-clones repos in an org and runs all scanners as a one-time full scan
+  ```bash
+  trufflehog github --repo <URL> --results=verified --exclude-detectors=Lob --json
+  ```
 
-Alerts include the exact file, line number, CVE ID, and a direct GitHub link to the finding.
+- `GITHUB_TOKEN` передаётся TruffleHog через переменную окружения, а не через аргументы командной строки. Telegram-токены в окружение дочернего процесса не передаются.
+- Результаты сохраняются по одному JSON-файлу на репозиторий в `results/`. Сырой ключ удаляется сразу после вычисления маски и не попадает в JSON, логи или Telegram.
+- Telegram-алерты содержат только тип детектора, файл со строкой, коммит и маску ключа: первые 8 символов для ключей длиннее 8 символов, иначе `[redacted]`.
+- Legacy-модули `scanners/trufflehog.py` и `core/reporter.py` также обновлены: только verified-результаты, нужные флаги и маскировка секретов.
 
----
+## Команды бота
 
-## Scanners Included
+- `/scan` — прочитать локальный `repos.txt` и запустить скан;
+- `/status` — показать текущий прогресс;
+- `/help` — справка;
+- отправить документ с именем `repos.txt` — бот проверит ссылки, атомарно сохранит файл и сразу запустит скан.
 
-| Scanner | What It Finds |
-|---|---|
-| TruffleHog | Secrets & API keys in code |
-| Gitleaks | Credentials in git history |
-| detect-secrets | Hardcoded sensitive values |
-| Bandit | Python insecure coding patterns |
-| Semgrep | Security anti-patterns |
-| Checkov | Cloud misconfigurations (Terraform, K8s) |
-| Grype | Known CVEs in dependencies |
-| osv-scanner | Vulnerable open source packages |
-| Zizmor | GitHub Actions security issues |
-| GitDorks | Secrets exposed via GitHub search API |
+Формат `repos.txt`: один HTTPS-URL вида `https://github.com/OWNER/REPOSITORY` на строку. Пустые строки, комментарии с `#` и дубликаты игнорируются. Ссылки с веткой, query-параметрами, логином/паролем или другим доменом отклоняются.
 
----
+## Требования
 
-## Requirements
+- Python 3.10+;
+- Git 2.20+;
+- TruffleHog v3 в `PATH`;
+- исходящий HTTPS с VPS к GitHub, Telegram API и сервисам, которые TruffleHog использует для проверки ключей;
+- системное время, синхронизированное через NTP (нужно для HTTPS и Telegram).
 
-### Python
-- Python 3.10+
-
-### External Tools (must be installed and in PATH)
+## Быстрый старт
 
 ```bash
-# TruffleHog
-curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh | sh -s -- -b /usr/local/bin
-
-# Gitleaks
-wget https://github.com/gitleaks/gitleaks/releases/latest/download/gitleaks_linux_x64.tar.gz
-tar -xzf gitleaks_linux_x64.tar.gz && mv gitleaks /usr/local/bin/
-
-# detect-secrets
-pip install detect-secrets
-
-# Bandit
-pip install bandit
-
-# Semgrep
-pip install semgrep
-
-# Checkov
-pip install checkov
-
-# Grype
-curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin
-
-# osv-scanner
-wget https://github.com/google/osv-scanner/releases/latest/download/osv-scanner_linux_amd64 -O /usr/local/bin/osv-scanner && chmod +x /usr/local/bin/osv-scanner
-
-# Zizmor
-cargo install zizmor   # requires Rust
-
-# gitdorks_go
-go install github.com/damit5/gitdorks_go@latest
-```
-
----
-
-## Setup
-
-**1. Clone the repo**
-```bash
-git clone https://github.com/Priyansh-01/Githawk.git
+git clone <URL_ВАШЕГО_ФОРКА> githawk
 cd githawk
-```
 
-**2. Install Python dependencies**
-```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
 pip install -r requirements.txt
+
+cp .env.example .env
+cp repos.txt.example repos.txt
+chmod 600 .env repos.txt
 ```
 
-**3. Configure secrets**
-```bash
-cp config/secrets.env.example config/secrets.env
-```
-
-Edit `config/secrets.env` and fill in your tokens:
+Заполните `.env`:
 
 ```env
-export GITHUB_TOKEN=ghp_your_token_here
-export TELEGRAM_TOKEN=your_bot_token          # optional
-export TELEGRAM_CHAT_ID=your_chat_id          # optional
-export DISCORD_WEBHOOK=https://discord.com/api/webhooks/...
+TELEGRAM_BOT_TOKEN=123456789:токен_от_BotFather
+TELEGRAM_CHAT_ID=123456789
+GITHUB_TOKEN=github_classic_pat
+SCAN_TIMEOUT_SECONDS=1800
 ```
 
-> **GITHUB_TOKEN** — needs `read:org` and `repo` scopes. Create at https://github.com/settings/tokens
->
-> **DISCORD_WEBHOOK** — create in Discord: Server Settings → Integrations → Webhooks
->
-> **TELEGRAM_TOKEN** — create a bot via @BotFather, then get your chat ID via @userinfobot
+- `TELEGRAM_BOT_TOKEN` — токен бота от [@BotFather](https://t.me/BotFather).
+- `TELEGRAM_CHAT_ID` — ваш числовой Telegram chat ID. Он одновременно является адресом для алертов и списком разрешённых чатов; сообщения из других чатов игнорируются. Для нескольких ID можно указать их через запятую. Узнать ID можно, например, через [@userinfobot](https://t.me/userinfobot).
+- `GITHUB_TOKEN` — GitHub classic PAT. Для публичных репозиториев достаточно минимальных прав чтения (`public_repo`), для приватных нужен доступ на чтение (`repo`). Не выдавайте права записи и административные права. TruffleHog GitHub source использует этот токен через `GITHUB_TOKEN`.
+- `SCAN_TIMEOUT_SECONDS` — таймаут одного репозитория, по умолчанию 1800 секунд.
 
----
+Заполните `repos.txt`:
 
-## How to Run
+```text
+https://github.com/owner/repository-one
+https://github.com/owner/repository-two
+```
+
+Проверьте установку TruffleHog и запустите бота:
 
 ```bash
-python3 main.py
+trufflehog --version
+python bot.py
 ```
 
-You will be prompted for the org name:
+После запуска отправьте боту `/start` или `/scan`. Если хотите управлять списком прямо из Telegram, отправьте документ `repos.txt` — после загрузки скан стартует автоматически.
 
-```
-🦅 GitHawk — GitHub Organization Security Monitor
-Enter GitHub organization name: OWASP
+## Результаты
+
+Для каждого репозитория создаётся файл `results/<owner>__<repo>.json`:
+
+```json
+{
+  "repository": "https://github.com/owner/repo",
+  "scanned_at": "2026-12-20T12:00:00Z",
+  "status": "ok",
+  "verified_count": 1,
+  "error": null,
+  "findings": [
+    {
+      "detector": "AWS",
+      "file": "config/prod.env",
+      "line": 12,
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "masked_secret": "AKIA1234..."
+    }
+  ]
+}
 ```
 
-- Default mode → real-time watch, polls every 60s for new commits
-- With `--scan` flag → one-time full scan of all repos
+Поля `Raw`, `Redacted`, `Secret`, `ExtraData` и `StructuredData` не сохраняются. Префикс ключа тоже является чувствительной информацией, поэтому каталоги `results/`, `state/`, файлы `.env` и `repos.txt` должны быть доступны только пользователю сервиса (`chmod 700 results state`, `chmod 600 .env repos.txt`).
+
+## Запуск через systemd на VPS
+
+Пример unit-файла: `deploy/githawk-bot.service`. Он рассчитан на каталог `/opt/githawk/app` и пользователя `githawk`.
 
 ```bash
-python3 main.py --scan
+sudo apt update
+sudo apt install -y git python3 python3-venv python3-pip curl
+
+# Официальный установщик TruffleHog
+curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh \
+  | sudo sh -s -- -b /usr/local/bin
+trufflehog --version
+
+sudo useradd --system --create-home --shell /usr/sbin/nologin githawk
+sudo mkdir -p /opt/githawk/app
+sudo chown -R githawk:githawk /opt/githawk
+
+sudo -u githawk git clone <URL_ВАШЕГО_ФОРКА> /opt/githawk/app
+cd /opt/githawk/app
+sudo -u githawk python3 -m venv .venv
+sudo -u githawk .venv/bin/pip install -r requirements.txt
+
+sudo -u githawk cp .env.example .env
+sudo -u githawk cp repos.txt.example repos.txt
+sudo -u githawk chmod 600 .env repos.txt
+sudo -u githawk nano .env
+sudo -u githawk nano repos.txt
+
+sudo cp deploy/githawk-bot.service /etc/systemd/system/githawk-bot.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now githawk-bot
+sudo systemctl status githawk-bot --no-pager
+sudo journalctl -u githawk-bot -f
 ```
 
-> **Note**: This tool works with GitHub **Organizations** only (e.g. `OWASP`, `Netflix`, `google`).
-> Personal user accounts are not supported.
+Логи содержат только имена репозиториев, статусы и типы ошибок. Токены и сырые ключи туда не записываются.
 
----
-
-## Example Run
+## Проверка
 
 ```bash
-$ python3 main.py
-
-🦅 GitHawk — GitHub Organization Security Monitor
-Enter GitHub organization name: OWASP
-
-✅ Watching OWASP in real-time (GitHub enforces minimum 60s poll interval)
-
-[*] Checking for new commits in OWASP...
-[+] Found 3 new commit(s). Scanning changed files only...
-[+] wrongsecrets-ctf-party: Fetching 2 changed file(s)...
-[!] wrongsecrets-ctf-party: New findings — alerting...
-[~] Next check in 60s...
+python -m unittest discover -s tests -v
 ```
 
-**Discord / Telegram alert received:**
-
-```
-━━━━━━━━━━━━━━━━━━━━━━━━
-🚨 SECURITY ALERT — GitHawk
-━━━━━━━━━━━━━━━━━━━━━━━━
-
-📌 What happened?
-A new code commit was scanned and security issues were found.
-
-🏢 Organization : OWASP
-📦 Repository   : wrongsecrets-ctf-party
-🕒 Detected at  : 2026-04-01 07:00 UTC
-⚠️  Risk Level   : 🟡 MEDIUM — Should be reviewed soon
-🔢 Total Issues : 7
-🛠 Tools Flagged: OSV-SCANNER
-
-🔗 View Commit:
-https://github.com/OWASP/wrongsecrets-ctf-party/commit/110f0781
-
-━━━━━━━━━━━━━━━━━━━━━━━━
-📋 WHAT WAS FOUND:
-━━━━━━━━━━━━━━━━━━━━━━━━
-
-📦 Open Source Vulnerabilities (outdated/risky libraries)
-  7 unique issue(s) across 7 location(s):
-  • [HIGH CVSS:7.5] CVE-2025-64756 in glob@10.4.5
-    🔗 https://github.com/OWASP/wrongsecrets-ctf-party/blob/110f0781/package-lock.json
-  • [HIGH CVSS:8.1] GHSA-5c6j-r48x-rmvq in serialize-javascript@4.0.0
-    ...
-
-💡 What should you do?
-🟡 Review the findings and fix before next release.
-━━━━━━━━━━━━━━━━━━━━━━━━
-```
-
----
-
-## Project Structure
-
-```
-githawk/
-├── main.py                  # Entry point
-├── requirements.txt
-├── config/
-│   ├── secrets.env          # Your tokens (gitignored)
-│   └── secrets.env.example  # Template
-├── core/
-│   ├── cli.py               # User prompts
-│   ├── repo_validator.py    # Validates org exists
-│   ├── github_repos.py      # Fetches org repo list
-│   ├── github_watcher.py    # Polls org events for new commits
-│   ├── repo_manager.py      # Downloads files / clones repos
-│   ├── scanner.py           # Runs all scanners
-│   ├── monitor.py           # Orchestrates scan + alert flow
-│   ├── reporter.py          # Formats and sends alerts
-│   └── risk_engine.py       # Classifies HIGH/MEDIUM/LOW
-├── scanners/
-│   ├── __init__.py          # Scanner registry
-│   ├── trufflehog.py
-│   ├── gitleaks.py
-│   ├── detect_secrets.py
-│   ├── bandit.py
-│   ├── semgrep.py
-│   ├── checkov.py
-│   ├── grype.py
-│   ├── osv_scanner.py
-│   ├── zizmor.py
-│   └── gitdorks.py
-├── utils/
-│   └── helpers.py           # Tool path resolution
-└── cache/
-    ├── events.json          # Last seen event ID (dedup)
-    └── seen_findings.json   # Already-alerted findings (dedup)
-```
-
----
-
-## How Deduplication Works
-
-Every finding is hashed (`sha256(org + repo + tool + finding_data)`). Once alerted, it's stored in `cache/seen_findings.json`. The same finding will never alert twice — even across restarts.
-
-To reset and re-alert everything:
-```bash
-rm cache/seen_findings.json cache/events.json
-```
-
----
-
-## Alert Channels
-
-| Channel | Required Config |
-|---|---|
-| Discord | `DISCORD_WEBHOOK` in secrets.env |
-| Telegram | `TELEGRAM_TOKEN` + `TELEGRAM_CHAT_ID` in secrets.env |
-
-Both are optional — if not set, alerts are skipped silently. You can use one or both.
-
----
-
-## Limitations
-
-- Works with **GitHub Organizations** only (not personal accounts)
-- `--scan` mode scans up to **50 repositories** per run *(limit will increase in future updates)*
-- GitDorks scanner uses GitHub Search API — rate limited to ~10 searches/minute
-- Real-time mode only sees events from the last ~300 events (GitHub API limit)
-- Requires all external tools installed and in PATH — missing tools are silently skipped
+Тесты используют подменённый запуск TruffleHog и проверяют флаги команды, фильтрацию `Verified`, исключение `Lob`, маскировку и отсутствие сырых ключей в JSON и сообщениях.
