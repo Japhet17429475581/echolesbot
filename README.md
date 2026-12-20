@@ -65,13 +65,14 @@
 export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
 ```
 
-- `TELEGRAM_BOT_TOKEN` — токен бота от [@BotFather](https://t.me/BotFather). В коде также поддерживается старый алиас `TELEGRAM_TOKEN`.
+- `TELEGRAM_BOT_TOKEN` — токен бота от [@BotFather](https://t.me/BotFather). На Bothost можно не задавать его вручную: платформа сама передаёт `TELEGRAM_BOT_TOKEN` и `BOT_TOKEN`. В коде также поддерживаются алиасы `TELEGRAM_TOKEN` и `API_TOKEN`.
 
 Необязательные:
 
 - `GITHUB_TOKEN` — GitHub classic PAT с минимальными правами чтения: `public_repo` для публичных репозиториев или `repo` для приватных. Без него можно сканировать публичные репозитории, но лимиты GitHub API будут ниже, а приватные репозитории будут недоступны.
 - `SCAN_TIMEOUT_SECONDS` — таймаут одного репозитория, по умолчанию `1800`;
 - `TRUFFLEHOG_BIN` — путь или имя бинарника TruffleHog, по умолчанию `trufflehog`;
+- `DATA_DIR` — базовый каталог для `results/` и `state/`; на Bothost платформа сама задаёт `/app/data`;
 - `RESULTS_DIR` — каталог JSON-результатов, по умолчанию `results` относительно каталога проекта;
 - `STATE_DIR` — каталог состояния Telegram long polling, по умолчанию `state`.
 
@@ -129,7 +130,7 @@ python bot.py
 }
 ```
 
-Поля `Raw`, `Redacted`, `RawV2`, `Secret`, `ExtraData` и `StructuredData` не сохраняются. Префикс ключа тоже является чувствительной информацией, поэтому каталоги `results/` и `state/` должны быть доступны только пользователю сервиса (`chmod 700 results state`).
+Поля `Raw`, `Redacted`, `RawV2`, `Secret`, `ExtraData` и `StructuredData` не сохраняются. Префикс ключа тоже является чувствительной информацией, поэтому каталоги `results/` и `state/` должны быть доступны только пользователю сервиса (`chmod 700 results state`). В Docker и на Bothost при заданном `DATA_DIR=/app/data` результаты лежат в `/app/data/results`, а состояние — в `/app/data/state`.
 
 ## Запуск в Docker
 
@@ -146,7 +147,7 @@ docker compose ps
 docker compose logs -f
 ```
 
-`docker-compose.yml` передаёт переменные из окружения хоста и не требует `.env`-файла. Каталоги `/app/results` и `/app/state` вынесены в volumes `results` и `state`, поэтому JSON-результаты и Telegram offset сохраняются между перезапусками контейнера.
+`docker-compose.yml` передаёт переменные из окружения хоста и не требует `.env`-файла. Каталоги `/app/data/results` и `/app/data/state` вынесены в volumes `results` и `state`, поэтому JSON-результаты и Telegram offset сохраняются между перезапусками контейнера.
 
 Без Compose:
 
@@ -158,10 +159,25 @@ docker run -d \
   --init \
   -e TELEGRAM_BOT_TOKEN \
   -e GITHUB_TOKEN \
-  -v echolesbot_results:/app/results \
-  -v echolesbot_state:/app/state \
+  -v echolesbot_results:/app/data/results \
+  -v echolesbot_state:/app/data/state \
   echolesbot
 ```
+
+## Деплой на Bothost
+
+Bothost запускает проект в Docker и на части нод монтирует `/app` с исходниками при старте. Поэтому в `Dockerfile` код специально расположен в `/usr/src/app`, TruffleHog — в `/usr/local/bin/trufflehog`, а изменяемые данные — в `/app/data`. Это соответствует [рекомендациям Bothost для кастомного Dockerfile](https://bothost.ru/docs/custom-dockerfile) и [справочнику ошибок деплоя](https://bothost.ru/docs/common-errors).
+
+Настройки бота в Bothost:
+
+1. **Git URL:** `https://github.com/Japhet17429475581/echolesbot.git`
+2. **Ветка:** `main`
+3. В блоке «Дополнительные настройки» включи **«Использовать собственный Dockerfile»**.
+4. Токен Telegram укажи в форме создания бота. Bothost сам передаст его как `TELEGRAM_BOT_TOKEN` / `BOT_TOKEN`.
+5. `GITHUB_TOKEN` добавляй только при необходимости: для приватных репозиториев и повышенных лимитов GitHub.
+6. После обновления кода нажимай **«Сохранить и пересобрать»** или запускай **новый деплой**. Обычный рестарт не пересобирает образ и не копирует новые файлы.
+
+Если включён автоматически сгенерированный Dockerfile без нашего файла, TruffleHog в образ не попадёт. Для этого форка нужен собственный `Dockerfile` из корня репозитория.
 
 ## Запуск через systemd на VPS
 
@@ -231,6 +247,8 @@ docker compose build --no-cache
 docker compose up -d
 docker compose logs -f
 ```
+
+На Bothost после обновления репозитория включи «Использовать собственный Dockerfile» и запусти новый деплой. Если видишь `ModuleNotFoundError: No module named 'core.repo_list'`, проверь, что деплоится ветка `main` с файлами `core/__init__.py` и `core/repo_list.py`, и что используется именно свежий образ из нового деплоя.
 
 ## Проверка
 

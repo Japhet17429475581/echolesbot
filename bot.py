@@ -63,7 +63,13 @@ def _resolve_path(env_name: str, default: Path) -> Path:
 
 
 def load_config() -> Config:
-    telegram_token = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "").strip()
+    telegram_token = (
+        os.getenv("TELEGRAM_BOT_TOKEN")
+        or os.getenv("BOT_TOKEN")
+        or os.getenv("TELEGRAM_TOKEN")
+        or os.getenv("API_TOKEN")
+        or ""
+    ).strip()
     if not telegram_token:
         raise ConfigError("TELEGRAM_BOT_TOKEN не задан в окружении")
 
@@ -82,11 +88,23 @@ def load_config() -> Config:
     if not shutil.which(trufflehog_bin):
         raise ConfigError("TruffleHog не найден в PATH (или проверьте TRUFFLEHOG_BIN)")
 
+    data_dir_value = (os.getenv("DATA_DIR") or "").strip()
+    if data_dir_value:
+        data_dir = Path(data_dir_value).expanduser()
+        if not data_dir.is_absolute():
+            data_dir = BASE_DIR / data_dir
+        data_dir = data_dir.resolve()
+        results_default = data_dir / "results"
+        state_default = data_dir / "state"
+    else:
+        results_default = BASE_DIR / "results"
+        state_default = BASE_DIR / "state"
+
     return Config(
         telegram_bot_token=telegram_token,
         github_token=github_token,
-        results_dir=_resolve_path("RESULTS_DIR", BASE_DIR / "results"),
-        state_dir=_resolve_path("STATE_DIR", BASE_DIR / "state"),
+        results_dir=_resolve_path("RESULTS_DIR", results_default),
+        state_dir=_resolve_path("STATE_DIR", state_default),
         scan_timeout=scan_timeout,
         trufflehog_bin=trufflehog_bin,
     )

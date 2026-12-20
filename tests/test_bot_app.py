@@ -306,6 +306,23 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(hasattr(config, "allowed_chat_ids"))
         self.assertFalse(hasattr(config, "repos_file"))
 
+    def test_bothost_bot_token_and_data_dir_are_supported(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir) / "data"
+            env = {
+                "BOT_TOKEN": "123:bothost-token",
+                "DATA_DIR": str(data_dir),
+            }
+
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+                "bot.shutil.which", return_value="/usr/local/bin/trufflehog"
+            ):
+                config = bot.load_config()
+
+            self.assertEqual(config.telegram_bot_token, "123:bothost-token")
+            self.assertEqual(config.results_dir, data_dir / "results")
+            self.assertEqual(config.state_dir, data_dir / "state")
+
     def test_optional_environment_overrides_are_read(self) -> None:
         env = {
             "TELEGRAM_BOT_TOKEN": "123:token",

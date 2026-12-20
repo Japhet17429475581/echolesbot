@@ -8,7 +8,9 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PATH="/opt/venv/bin:/usr/local/bin:${PATH}"
+    PATH="/opt/venv/bin:/usr/local/bin:${PATH}" \
+    PYTHONPATH="/usr/src/app" \
+    DATA_DIR="/app/data"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
@@ -21,7 +23,7 @@ RUN groupadd --system --gid 10001 githawk \
     && useradd --system --uid 10001 --gid githawk \
        --create-home --home-dir /home/githawk --shell /usr/sbin/nologin githawk
 
-WORKDIR /app
+WORKDIR /usr/src/app
 
 COPY requirements.txt ./
 RUN python -m venv /opt/venv \
@@ -29,9 +31,9 @@ RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install -r requirements.txt
 
 COPY --chown=githawk:githawk . .
-RUN mkdir -p /app/results /app/state \
-    && chown -R githawk:githawk /app/results /app/state
+RUN mkdir -p /app/data/results /app/data/state \
+    && chmod -R 0777 /app/data
 
 USER githawk
 
-CMD ["python", "bot.py"]
+CMD ["python", "/usr/src/app/bot.py"]

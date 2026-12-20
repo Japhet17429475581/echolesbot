@@ -11,11 +11,12 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       SCAN_TIMEOUT_SECONDS: ${SCAN_TIMEOUT_SECONDS:-1800}
       TRUFFLEHOG_BIN: ${TRUFFLEHOG_BIN:-trufflehog}
-      RESULTS_DIR: ${RESULTS_DIR:-/app/results}
-      STATE_DIR: ${STATE_DIR:-/app/state}
+      DATA_DIR: ${DATA_DIR:-/app/data}
+      RESULTS_DIR: ${RESULTS_DIR:-/app/data/results}
+      STATE_DIR: ${STATE_DIR:-/app/data/state}
     volumes:
-      - results:/app/results
-      - state:/app/state
+      - results:/app/data/results
+      - state:/app/data/state
 
 volumes:
   results:
