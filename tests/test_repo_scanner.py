@@ -1,12 +1,22 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
 from core.repo_list import GitHubRepo
-from core.repo_scanner import build_trufflehog_command, parse_verified_findings, scan_repository
+from core.repo_scanner import (
+    ScanMode,
+    _run_subprocess,
+    build_trufflehog_command,
+    parse_findings,
+    parse_verified_findings,
+    scan_repository,
+)
 from utils.secrets import mask_secret
 
 
@@ -34,7 +44,7 @@ class SecretMaskingTests(unittest.TestCase):
 
 
 class TruffleHogOutputTests(unittest.TestCase):
-    def test_only_verified_non_lob_findings_are_kept_and_sanitized(self) -> None:
+    def test_verified_mode_keeps_only_verified_non_lob_findings(self) -> None:
         output = "\n".join(
             [
                 _json_line(
@@ -88,21 +98,51 @@ class TruffleHogOutputTests(unittest.TestCase):
         findings = parse_verified_findings(output)
 
         self.assertEqual(len(findings), 1)
-        self.assertEqual(
-            findings[0],
-            {
-                "detector": "AWS",
-                "file": "config/prod.env",
-                "line": 12,
-                "commit": "a" * 40,
-                "masked_secret": "UNIT-TES...",
-            },
+        self.assertEqual(findings[0]["detector"], "AWS")
+        self.assertEqual(findings[0]["file"], "config/prod.env")
+        self.assertEqual(findings[0]["line"], 12)
+        self.assertEqual(findings[0]["commit"], "a" * 40)
+        self.assertEqual(findings[0]["secret"], RAW_SECRET)
+        self.assertEqual(findings[0]["masked_secret"], "UNIT-TES...")
+        self.assertEqual(findings[0]["verification"], "verified")
+        self.assertNotIn(UNVERIFIED_SECRET, json.dumps(findings))
+        self.assertNotIn(LOB_SECRET, json.dumps(findings))
+        self.assertNotIn("sensitive extra data", json.dumps(findings))
+
+    def test_unverified_mode_keeps_all_non_lob_results(self) -> None:
+        output = "\n".join(
+            [
+                _json_line(
+                    {
+                        "SourceMetadata": {"Data": {"Git": {"commit": "a" * 40, "file": "a"}}},
+                        "DetectorName": "AWS",
+                        "Verified": False,
+                        "Raw": UNVERIFIED_SECRET,
+                    }
+                ),
+                _json_line(
+                    {
+                        "SourceMetadata": {"Data": {"Git": {"commit": "b" * 40, "file": "b"}}},
+                        "DetectorName": "GitHub",
+                        "Raw": "UNKNOWN-SECRET-123456789",
+                    }
+                ),
+                _json_line(
+                    {
+                        "SourceMetadata": {"Data": {"Git": {"commit": "c" * 40, "file": "lob"}}},
+                        "DetectorName": "Lob",
+                        "Verified": False,
+                        "Raw": LOB_SECRET,
+                    }
+                ),
+            ]
         )
-        serialized = json.dumps(findings)
-        self.assertNotIn(RAW_SECRET, serialized)
-        self.assertNotIn(UNVERIFIED_SECRET, serialized)
-        self.assertNotIn(LOB_SECRET, serialized)
-        self.assertNotIn("sensitive extra data", serialized)
+
+        findings = parse_findings(output, ScanMode.UNVERIFIED)
+
+        self.assertEqual([finding["detector"] for finding in findings], ["AWS", "GitHub"])
+        self.assertEqual([finding["verification"] for finding in findings], ["unverified", "unknown"])
+        self.assertEqual(findings[0]["secret"], UNVERIFIED_SECRET)
 
     def test_short_secret_in_output_stays_redacted(self) -> None:
         output = _json_line(
@@ -118,7 +158,7 @@ class TruffleHogOutputTests(unittest.TestCase):
 
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["masked_secret"], "[redacted]")
-        self.assertNotIn("short", json.dumps(findings))
+        self.assertEqual(findings[0]["secret"], "short")
 
 
 class TruffleHogCommandTests(unittest.TestCase):
@@ -133,6 +173,23 @@ class TruffleHogCommandTests(unittest.TestCase):
                 "--repo",
                 REPO.url,
                 "--results=verified",
+                "--exclude-detectors=Lob",
+                "--json",
+            ],
+        )
+
+    def test_unverified_command_disables_live_verification(self) -> None:
+        command = build_trufflehog_command(REPO.url, mode=ScanMode.UNVERIFIED)
+
+        self.assertEqual(
+            command,
+            [
+                "trufflehog",
+                "github",
+                "--repo",
+                REPO.url,
+                "--no-verification",
+                "--results=verified,unverified,unknown",
                 "--exclude-detectors=Lob",
                 "--json",
             ],
@@ -180,9 +237,13 @@ class TruffleHogCommandTests(unittest.TestCase):
 
             self.assertEqual(result.status, "ok")
             self.assertEqual(payload["verified_count"], 1)
+            self.assertEqual(payload["finding_count"], 1)
+            self.assertEqual(payload["mode"], "verified")
             self.assertEqual(payload["findings"][0]["masked_secret"], "UNIT-TES...")
+            self.assertEqual(result.findings[0]["secret"], RAW_SECRET)
             self.assertNotIn(RAW_SECRET, result_text)
             self.assertNotIn("Raw", payload["findings"][0])
+            self.assertNotIn("secret", payload["findings"][0])
 
         self.assertEqual(captured["command"][1], "github")
         self.assertIn("--results=verified", captured["command"])
@@ -192,6 +253,36 @@ class TruffleHogCommandTests(unittest.TestCase):
         self.assertNotIn("TELEGRAM_BOT_TOKEN", captured["kwargs"]["env"])
         self.assertNotIn("UNRELATED_SECRET", captured["kwargs"]["env"])
         self.assertEqual(captured["kwargs"]["env"]["GIT_TERMINAL_PROMPT"], "0")
+
+    def test_unverified_scan_reports_masked_secret_but_no_raw_json(self) -> None:
+        stdout = _json_line(
+            {
+                "SourceMetadata": {"Data": {"Git": {"commit": "f" * 40, "file": "leak.txt"}}},
+                "DetectorName": "Generic",
+                "Verified": False,
+                "Raw": RAW_SECRET,
+            }
+        )
+
+        def fake_runner(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = scan_repository(
+                REPO,
+                output_dir=temp_dir,
+                github_token="",
+                mode=ScanMode.UNVERIFIED,
+                runner=fake_runner,
+            )
+            payload = json.loads(result.result_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(payload["mode"], "unverified")
+        self.assertEqual(payload["finding_count"], 1)
+        self.assertEqual(payload["verified_count"], 0)
+        self.assertEqual(payload["findings"][0]["masked_secret"], "UNIT-TES...")
+        self.assertEqual(payload["findings"][0]["verification"], "unverified")
+        self.assertEqual(result.findings[0]["secret"], RAW_SECRET)
 
     def test_scan_without_github_token_runs_unauthenticated(self) -> None:
         captured: dict = {}
@@ -252,6 +343,50 @@ class TruffleHogCommandTests(unittest.TestCase):
         self.assertEqual(result.status, "timeout")
         self.assertEqual(result.error, "scan exceeded 5 seconds")
         self.assertNotIn(RAW_SECRET, result_text)
+
+    def test_preset_cancel_event_skips_runner(self) -> None:
+        cancel_event = threading.Event()
+        cancel_event.set()
+        called = False
+
+        def fake_runner(command, **kwargs):
+            nonlocal called
+            called = True
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = scan_repository(
+                REPO,
+                output_dir=temp_dir,
+                github_token="",
+                cancel_event=cancel_event,
+                runner=fake_runner,
+            )
+            payload = json.loads(result.result_path.read_text(encoding="utf-8"))
+
+        self.assertFalse(called)
+        self.assertEqual(result.status, "cancelled")
+        self.assertEqual(result.error, "scan cancelled")
+        self.assertEqual(payload["status"], "cancelled")
+
+    def test_running_subprocess_is_terminated_by_cancel_event(self) -> None:
+        cancel_event = threading.Event()
+        outcome: dict = {}
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+
+        thread = threading.Thread(
+            target=lambda: outcome.setdefault(
+                "value",
+                _run_subprocess(command, os.environ.copy(), timeout=30, cancel_event=cancel_event),
+            )
+        )
+        thread.start()
+        time.sleep(0.3)
+        cancel_event.set()
+        thread.join(timeout=3)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcome["value"][:2], ("cancelled", "scan cancelled"))
 
 
 if __name__ == "__main__":

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 import time
 from typing import Any
 
 from core.repo_list import GitHubRepo, parse_repo_lines
+from core.repo_scanner import ScanMode
 from core.scan_manager import ScanManager
 from core.telegram_api import TelegramTransport
 from core.ui import (
@@ -29,37 +31,52 @@ MAX_REMEMBERED_CHATS = 128
 CallbackHandler = Callable[[str, str, int | None], None]
 
 
+@dataclass(frozen=True)
+class RememberedScan:
+    repos: tuple[GitHubRepo, ...]
+    mode: ScanMode
+
+
 class BotApp:
     def __init__(self, telegram: TelegramTransport, manager: ScanManager) -> None:
         self._telegram = telegram
         self._manager = manager
-        self._last_repos: OrderedDict[str, tuple[GitHubRepo, ...]] = OrderedDict()
+        self._last_scans: OrderedDict[str, RememberedScan] = OrderedDict()
+        self._pending_modes: OrderedDict[str, ScanMode] = OrderedDict()
         self._callback_handlers: dict[str, CallbackHandler] = {
             CallbackAction.ENTER_LINKS.value: self._on_enter_links,
+            CallbackAction.ENTER_LINKS_UNVERIFIED.value: self._on_enter_unverified,
+            CallbackAction.CANCEL_SCAN.value: self._on_cancel_scan,
             CallbackAction.STATUS.value: self._on_status,
             CallbackAction.HELP.value: self._on_help,
             CallbackAction.MENU.value: self._on_menu,
             CallbackAction.RERUN.value: self._on_rerun,
         }
 
-    def _remember_repos(self, chat_id: str, repos: tuple[GitHubRepo, ...]) -> None:
-        self._last_repos[chat_id] = repos
-        self._last_repos.move_to_end(chat_id)
-        while len(self._last_repos) > MAX_REMEMBERED_CHATS:
-            self._last_repos.popitem(last=False)
+    def _remember_scan(self, chat_id: str, repos: tuple[GitHubRepo, ...], mode: ScanMode) -> None:
+        self._last_scans[chat_id] = RememberedScan(repos=repos, mode=mode)
+        self._last_scans.move_to_end(chat_id)
+        while len(self._last_scans) > MAX_REMEMBERED_CHATS:
+            self._last_scans.popitem(last=False)
 
-    def _last_repos_for(self, chat_id: str) -> tuple[GitHubRepo, ...] | None:
-        repos = self._last_repos.get(chat_id)
-        if repos is not None:
-            self._last_repos.move_to_end(chat_id)
-        return repos
+    def _last_scan_for(self, chat_id: str) -> RememberedScan | None:
+        scan = self._last_scans.get(chat_id)
+        if scan is not None:
+            self._last_scans.move_to_end(chat_id)
+        return scan
+
+    def _remember_pending_mode(self, chat_id: str, mode: ScanMode) -> None:
+        self._pending_modes[chat_id] = mode
+        self._pending_modes.move_to_end(chat_id)
+        while len(self._pending_modes) > MAX_REMEMBERED_CHATS:
+            self._pending_modes.popitem(last=False)
 
     def _progress_text(self, chat_id: str) -> str:
         progress = self._manager.progress()
         elapsed = 0.0
         if progress.running and progress.started_at is not None:
             elapsed = time.monotonic() - progress.started_at
-        last_repos = self._last_repos.get(chat_id)
+        last_scan = self._last_scans.get(chat_id)
         return format_progress_text(
             running=progress.running,
             completed=progress.completed,
@@ -68,7 +85,8 @@ class BotApp:
             errors=progress.errors,
             current_repo=progress.current_repo,
             elapsed_seconds=elapsed,
-            last_repo_count=len(last_repos) if last_repos is not None else None,
+            last_repo_count=len(last_scan.repos) if last_scan is not None else None,
+            mode=progress.mode,
         )
 
     def _edit_or_send(
@@ -92,10 +110,22 @@ class BotApp:
             reply_markup=status_keyboard(progress.running),
         )
 
-    def _prompt_for_links(self, chat_id: str, message_id: int | None = None) -> None:
-        self._edit_or_send(chat_id, message_id, input_prompt_text(), input_keyboard())
+    def _prompt_for_links(
+        self,
+        chat_id: str,
+        mode: ScanMode = ScanMode.VERIFIED,
+        message_id: int | None = None,
+    ) -> None:
+        self._remember_pending_mode(chat_id, mode)
+        self._edit_or_send(chat_id, message_id, input_prompt_text(mode), input_keyboard())
 
-    def _start_manual_scan(self, chat_id: str, text: str) -> None:
+    def _start_manual_scan(
+        self,
+        chat_id: str,
+        text: str,
+        forced_mode: ScanMode | None = None,
+    ) -> None:
+        mode = forced_mode if forced_mode is not None else self._pending_modes.get(chat_id, ScanMode.VERIFIED)
         parsed = parse_repo_lines(text)
         errors_text = format_parse_errors(parsed.errors)
         if not parsed.repos:
@@ -105,14 +135,16 @@ class BotApp:
             self._telegram.send_message(chat_id, "\n".join(parts), reply_markup=input_keyboard())
             return
 
+        self._pending_modes.pop(chat_id, None)
         if errors_text:
             self._telegram.send_message(chat_id, errors_text)
 
-        if self._manager.start(parsed.repos, chat_id):
-            self._remember_repos(chat_id, parsed.repos)
+        if self._manager.start(parsed.repos, chat_id, mode=mode):
+            self._remember_scan(chat_id, parsed.repos, mode)
+            mode_label = "без проверки" if mode is ScanMode.UNVERIFIED else "verified"
             self._telegram.send_message(
                 chat_id,
-                f"✅ Принял ссылок: {len(parsed.repos)}. Скан запущен.",
+                f"✅ Принял ссылок: {len(parsed.repos)}. Режим: {mode_label}. Скан запущен.",
                 reply_markup=scan_started_keyboard(),
             )
         else:
@@ -124,7 +156,29 @@ class BotApp:
 
     def _on_enter_links(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
         self._telegram.answer_callback_query(callback_id, "Жду список ссылок")
-        self._prompt_for_links(chat_id, message_id)
+        self._prompt_for_links(chat_id, ScanMode.VERIFIED, message_id)
+
+    def _on_enter_unverified(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
+        self._telegram.answer_callback_query(callback_id, "Режим без проверки")
+        self._prompt_for_links(chat_id, ScanMode.UNVERIFIED, message_id)
+
+    def _on_cancel_scan(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
+        if self._manager.cancel():
+            self._telegram.answer_callback_query(callback_id, "Останавливаю скан")
+            self._edit_or_send(
+                chat_id,
+                message_id,
+                "⏹ Останавливаю скан…",
+                back_to_menu_keyboard(),
+            )
+            return
+        self._telegram.answer_callback_query(callback_id, "Скан уже не выполняется")
+        self._edit_or_send(
+            chat_id,
+            message_id,
+            self._progress_text(chat_id),
+            status_keyboard(False),
+        )
 
     def _on_status(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
         progress = self._manager.progress()
@@ -141,20 +195,22 @@ class BotApp:
         self._edit_or_send(chat_id, message_id, help_text(), back_to_menu_keyboard())
 
     def _on_menu(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
+        self._pending_modes.pop(chat_id, None)
         self._telegram.answer_callback_query(callback_id)
         self._edit_or_send(chat_id, message_id, menu_text(), main_menu_keyboard())
 
     def _on_rerun(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
-        last_repos = self._last_repos_for(chat_id)
-        if not last_repos:
+        last_scan = self._last_scan_for(chat_id)
+        if last_scan is None:
             self._telegram.answer_callback_query(callback_id, "Сначала пришли список ссылок")
             return
-        if self._manager.start(last_repos, chat_id):
+        if self._manager.start(last_scan.repos, chat_id, mode=last_scan.mode):
+            mode_label = "без проверки" if last_scan.mode is ScanMode.UNVERIFIED else "verified"
             self._telegram.answer_callback_query(callback_id, "Повторяю скан")
             self._edit_or_send(
                 chat_id,
                 message_id,
-                f"🔁 Повторно запускаю скан: {len(last_repos)} реп.",
+                f"🔁 Повторно запускаю скан: {len(last_scan.repos)} реп. Режим: {mode_label}.",
                 scan_started_keyboard(),
             )
             return
@@ -226,6 +282,7 @@ class BotApp:
             self._telegram.send_message(chat_id, help_text(), reply_markup=back_to_menu_keyboard())
             return
         if command == "/cancel":
+            self._pending_modes.pop(chat_id, None)
             self._telegram.send_message(chat_id, menu_text(), reply_markup=main_menu_keyboard())
             return
         if command == "/status":
@@ -235,9 +292,9 @@ class BotApp:
             inline_links = first_parts[1].split() if len(first_parts) > 1 else []
             payload = "\n".join([*inline_links, *lines[1:]]).strip()
             if payload:
-                self._start_manual_scan(chat_id, payload)
+                self._start_manual_scan(chat_id, payload, forced_mode=ScanMode.VERIFIED)
             else:
-                self._prompt_for_links(chat_id)
+                self._prompt_for_links(chat_id, ScanMode.VERIFIED)
             return
         if command.startswith("/"):
             self._telegram.send_message(chat_id, "Неизвестная команда. Используйте /help.")

@@ -5,7 +5,7 @@ import unittest
 
 from core.config import Config
 from core.repo_list import GitHubRepo
-from core.repo_scanner import RepoScanResult
+from core.repo_scanner import RepoScanResult, ScanMode
 from core.scan_manager import ScanManager
 
 
@@ -63,7 +63,9 @@ class ScanManagerTests(unittest.TestCase):
                     "file": "config.env",
                     "line": 4,
                     "commit": "a" * 40,
+                    "secret": "FULL-SECRET-VALUE-0123456789",
                     "masked_secret": "UNIT-TES...",
+                    "verification": "verified",
                 }
                 return RepoScanResult(repo, "ok", (finding,), result_path, None)
 
@@ -85,10 +87,12 @@ class ScanManagerTests(unittest.TestCase):
                 self.assertEqual(call["github_token"], "github-token")
                 self.assertEqual(call["timeout"], 77)
                 self.assertEqual(call["trufflehog_bin"], "custom-trufflehog")
+                self.assertEqual(call["mode"], ScanMode.VERIFIED)
+                self.assertIsNotNone(call["cancel_event"])
 
             alert = telegram.messages[0]
             self.assertIn("Verified-находки", alert["text"])
-            self.assertIn("UNIT-TES...", alert["text"])
+            self.assertIn("FULL-SECRET-VALUE-0123456789", alert["text"])
 
             summary = telegram.messages[-1]
             self.assertIn("2/2", summary["text"])
@@ -118,6 +122,87 @@ class ScanManagerTests(unittest.TestCase):
             release.set()
             manager.wait(timeout=2)
             self.assertFalse(manager.is_running())
+
+    def test_unverified_mode_is_reflected_in_alert_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = self._config(temp_dir)
+            telegram = FakeTelegram()
+            repo = GitHubRepo("acme", "raw", "https://github.com/acme/raw")
+            finding = {
+                "detector": "Generic",
+                "file": "leak.txt",
+                "line": 2,
+                "commit": "c" * 40,
+                "secret": "FULL-UNVERIFIED-SECRET-0123456789",
+                "masked_secret": "FULL-UNV...",
+                "verification": "unverified",
+            }
+
+            def raw_scanner(**kwargs):
+                return RepoScanResult(
+                    repo,
+                    "ok",
+                    (finding,),
+                    config.results_dir / "raw.json",
+                    None,
+                )
+
+            manager = ScanManager(config, telegram, scanner=raw_scanner)
+            self.assertTrue(manager.start([repo], "42", mode=ScanMode.UNVERIFIED))
+            manager.wait(timeout=2)
+
+            alert = telegram.messages[0]["text"]
+            self.assertIn("Находки без проверки", alert)
+            self.assertIn("FULL-UNVERIFIED-SECRET-0123456789", alert)
+            self.assertIn("Проверка: unverified", alert)
+            summary = telegram.messages[-1]["text"]
+            self.assertIn("Режим: без проверки ключей", summary)
+            self.assertIn("Находок: 1", summary)
+            self.assertIn(
+                "enter_links_unverified",
+                {button["callback_data"] for button in _buttons(telegram.messages[-1]["reply_markup"])},
+            )
+
+    def test_cancel_stops_current_repo_and_skips_remaining(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = self._config(temp_dir)
+            telegram = FakeTelegram()
+            repos = [
+                GitHubRepo("acme", "first", "https://github.com/acme/first"),
+                GitHubRepo("acme", "second", "https://github.com/acme/second"),
+            ]
+            started = threading.Event()
+            scanned: list[str] = []
+
+            def cancellable_scanner(**kwargs):
+                repo = kwargs["repo"]
+                scanned.append(repo.name)
+                started.set()
+                kwargs["cancel_event"].wait(timeout=2)
+                return RepoScanResult(
+                    repo,
+                    "cancelled",
+                    (),
+                    config.results_dir / f"{repo.name}.json",
+                    "scan cancelled",
+                )
+
+            manager = ScanManager(config, telegram, scanner=cancellable_scanner)
+            self.assertTrue(manager.start(repos, "42", mode=ScanMode.UNVERIFIED))
+            self.assertTrue(started.wait(timeout=1))
+            self.assertTrue(manager.cancel())
+            manager.wait(timeout=2)
+
+            self.assertFalse(manager.is_running())
+            self.assertFalse(manager.cancel())
+            self.assertEqual(scanned, ["first"])
+            progress = manager.progress()
+            self.assertTrue(progress.cancelled)
+            self.assertEqual(progress.completed, 0)
+            self.assertEqual(progress.mode, ScanMode.UNVERIFIED)
+            summary = telegram.messages[-1]["text"]
+            self.assertIn("Сканирование отменено", summary)
+            self.assertIn("Режим: без проверки ключей", summary)
 
     def test_unexpected_scanner_exception_is_reported_safely(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

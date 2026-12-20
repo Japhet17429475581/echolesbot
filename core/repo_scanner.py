@@ -1,14 +1,18 @@
-"""Run TruffleHog for explicit GitHub repositories and store sanitized results."""
+"""Run TruffleHog for explicit GitHub repositories and persist safe reports."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
+import threading
+import time
 from typing import Any, Callable, Literal
 
 from core.repo_list import GitHubRepo
@@ -16,12 +20,22 @@ from core.storage import write_json_atomic
 from utils.secrets import mask_secret
 
 
-TRUFFLEHOG_REQUIRED_FLAGS = (
-    "--results=verified",
+class ScanMode(str, Enum):
+    VERIFIED = "verified"
+    UNVERIFIED = "unverified"
+
+
+_COMMON_FLAGS = (
     "--exclude-detectors=Lob",
     "--json",
 )
-
+_MODE_FLAGS = {
+    ScanMode.VERIFIED: ("--results=verified",),
+    ScanMode.UNVERIFIED: (
+        "--no-verification",
+        "--results=verified,unverified,unknown",
+    ),
+}
 _CHILD_ENV_ALLOWLIST = (
     "PATH",
     "HOME",
@@ -49,7 +63,7 @@ _CHILD_ENV_ALLOWLIST = (
     "PATHEXT",
 )
 
-ScanStatus = Literal["ok", "timeout", "error"]
+ScanStatus = Literal["ok", "timeout", "error", "cancelled"]
 ScanRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -57,18 +71,28 @@ ScanRunner = Callable[..., subprocess.CompletedProcess[str]]
 class RepoScanResult:
     repository: GitHubRepo
     status: ScanStatus
-    findings: tuple[dict[str, Any], ...]
+    findings: tuple[dict[str, Any], ...] = field(repr=False, compare=False)
     result_path: Path
     error: str | None = None
 
 
-def build_trufflehog_command(repo_url: str, trufflehog_bin: str = "trufflehog") -> list[str]:
+def _coerce_mode(mode: ScanMode | str) -> ScanMode:
+    return mode if isinstance(mode, ScanMode) else ScanMode(mode)
+
+
+def build_trufflehog_command(
+    repo_url: str,
+    trufflehog_bin: str = "trufflehog",
+    mode: ScanMode | str = ScanMode.VERIFIED,
+) -> list[str]:
+    normalized_mode = _coerce_mode(mode)
     return [
         trufflehog_bin,
         "github",
         "--repo",
         repo_url,
-        *TRUFFLEHOG_REQUIRED_FLAGS,
+        *_MODE_FLAGS[normalized_mode],
+        *_COMMON_FLAGS,
     ]
 
 
@@ -140,15 +164,24 @@ def _extract_location(item: dict[str, Any]) -> tuple[str, str, int | None]:
         item.get("line"),
     )
 
-    return (
-        _clean_text(file_path, 500),
-        _clean_text(commit, 100),
-        line,
-    )
+    return _clean_text(file_path, 500), _clean_text(commit, 100), line
 
 
-def parse_verified_findings(stdout: str) -> list[dict[str, Any]]:
-    """Parse NDJSON stdout and keep only verified, sanitized metadata."""
+def _raw_secret(item: dict[str, Any]) -> str:
+    for key in ("Raw", "RawV2", "Secret"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def parse_findings(stdout: str, mode: ScanMode | str = ScanMode.VERIFIED) -> list[dict[str, Any]]:
+    """Parse TruffleHog NDJSON for the selected mode.
+
+    Internal findings retain the full secret for Telegram alerts. The report
+    writer removes it and stores only the masked value.
+    """
+    normalized_mode = _coerce_mode(mode)
     findings: list[dict[str, Any]] = []
     seen: set[tuple[object, ...]] = set()
 
@@ -160,7 +193,11 @@ def parse_verified_findings(stdout: str) -> list[dict[str, Any]]:
             item = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if not isinstance(item, dict) or item.get("Verified") is not True:
+        if not isinstance(item, dict):
+            continue
+
+        verified = item.get("Verified")
+        if normalized_mode is ScanMode.VERIFIED and verified is not True:
             continue
 
         detector_source = item.get("DetectorName")
@@ -171,26 +208,24 @@ def parse_verified_findings(stdout: str) -> list[dict[str, Any]]:
             continue
 
         file_path, commit, line_number = _extract_location(item)
-        raw_value = item.get("Raw")
-        if not isinstance(raw_value, str) or not raw_value.strip():
-            raw_value = item.get("RawV2")
-        if not isinstance(raw_value, str) or not raw_value.strip():
-            raw_value = item.get("Secret")
-        masked_secret = mask_secret(raw_value)
+        secret = _raw_secret(item)
+        verification = "verified" if verified is True else "unverified" if verified is False else "unknown"
 
         finding: dict[str, Any] = {
             "detector": detector,
             "file": file_path,
             "line": line_number,
             "commit": commit,
-            "masked_secret": masked_secret,
+            "secret": secret,
+            "masked_secret": mask_secret(secret),
+            "verification": verification,
         }
         dedupe_key = (
             finding["detector"],
             finding["file"],
             finding["line"],
             finding["commit"],
-            finding["masked_secret"],
+            finding["secret"],
         )
         if dedupe_key in seen:
             continue
@@ -200,9 +235,105 @@ def parse_verified_findings(stdout: str) -> list[dict[str, Any]]:
     return findings
 
 
+def parse_verified_findings(stdout: str) -> list[dict[str, Any]]:
+    return parse_findings(stdout, ScanMode.VERIFIED)
+
+
+def _report_finding(finding: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "detector": finding["detector"],
+        "file": finding["file"],
+        "line": finding["line"],
+        "commit": finding["commit"],
+        "masked_secret": finding["masked_secret"],
+        "verification": finding["verification"],
+    }
+
+
 def result_path_for(output_dir: str | os.PathLike[str], repo: GitHubRepo) -> Path:
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repo.owner}__{repo.name}")
     return Path(output_dir) / f"{safe_name}.json"
+
+
+def _terminate_process(process: subprocess.Popen[str]) -> None:
+    if process.poll() is None:
+        try:
+            if os.name == "posix":
+                os.killpg(process.pid, signal.SIGTERM)
+            else:
+                process.terminate()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "posix":
+                    os.killpg(process.pid, signal.SIGKILL)
+                else:
+                    process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    if process.stdout is not None:
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
+
+
+def _run_subprocess(
+    command: list[str],
+    env: dict[str, str],
+    timeout: int,
+    cancel_event: threading.Event | None,
+) -> tuple[ScanStatus, str | None, str]:
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        process = subprocess.Popen(command, **popen_kwargs)
+    except FileNotFoundError:
+        return "error", "trufflehog not found in PATH", ""
+    except OSError:
+        return "error", "failed to start trufflehog", ""
+
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process(process)
+                return "cancelled", "scan cancelled", ""
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_process(process)
+                return "timeout", f"scan exceeded {timeout} seconds", ""
+
+            try:
+                stdout, _ = process.communicate(timeout=min(0.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    except Exception:
+        _terminate_process(process)
+        return "error", "unexpected error while running trufflehog", ""
+
+    if process.returncode != 0:
+        return "error", f"trufflehog exited with code {int(process.returncode)}", ""
+    return "ok", None, stdout or ""
 
 
 def scan_repository(
@@ -211,56 +342,65 @@ def scan_repository(
     github_token: str,
     timeout: int = 1800,
     trufflehog_bin: str = "trufflehog",
+    mode: ScanMode | str = ScanMode.VERIFIED,
+    cancel_event: threading.Event | None = None,
     runner: ScanRunner | None = None,
 ) -> RepoScanResult:
     """Run TruffleHog for one repository, persist a sanitized report, and return it."""
+    normalized_mode = _coerce_mode(mode)
     result_path = result_path_for(output_dir, repo)
     result_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    command = build_trufflehog_command(repo.url, trufflehog_bin)
-    run = runner or subprocess.run
+    command = build_trufflehog_command(repo.url, trufflehog_bin, normalized_mode)
+    env = _child_environment(github_token)
     status: ScanStatus = "ok"
     error: str | None = None
-    findings: list[dict[str, Any]] = []
+    stdout = ""
 
-    try:
-        completed = run(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-            env=_child_environment(github_token),
-        )
-    except FileNotFoundError:
-        status = "error"
-        error = "trufflehog not found in PATH"
-    except subprocess.TimeoutExpired:
-        status = "timeout"
-        error = f"scan exceeded {timeout} seconds"
-    except OSError:
-        status = "error"
-        error = "failed to start trufflehog"
-    except Exception:
-        status = "error"
-        error = "unexpected error while running trufflehog"
+    if cancel_event is not None and cancel_event.is_set():
+        status, error = "cancelled", "scan cancelled"
+    elif runner is None:
+        status, error, stdout = _run_subprocess(command, env, timeout, cancel_event)
     else:
-        if completed.returncode != 0:
-            status = "error"
-            error = f"trufflehog exited with code {int(completed.returncode)}"
+        try:
+            completed = runner(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+                env=env,
+            )
+        except FileNotFoundError:
+            status, error = "error", "trufflehog not found in PATH"
+        except subprocess.TimeoutExpired:
+            status, error = "timeout", f"scan exceeded {timeout} seconds"
+        except OSError:
+            status, error = "error", "failed to start trufflehog"
+        except Exception:
+            status, error = "error", "unexpected error while running trufflehog"
         else:
-            findings = parse_verified_findings(completed.stdout or "")
+            if cancel_event is not None and cancel_event.is_set():
+                status, error = "cancelled", "scan cancelled"
+            elif completed.returncode != 0:
+                status = "error"
+                error = f"trufflehog exited with code {int(completed.returncode)}"
+            else:
+                stdout = completed.stdout or ""
 
+    findings = parse_findings(stdout, normalized_mode) if status == "ok" else []
     payload = {
         "repository": repo.url,
         "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "mode": normalized_mode.value,
         "status": status,
-        "verified_count": len(findings),
+        "finding_count": len(findings),
+        "verified_count": sum(1 for finding in findings if finding["verification"] == "verified"),
         "error": error,
-        "findings": findings,
+        "findings": [_report_finding(finding) for finding in findings],
     }
     write_json_atomic(result_path, payload)
 

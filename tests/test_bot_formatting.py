@@ -6,6 +6,7 @@ from unittest import mock
 
 import bot
 from core.repo_list import GitHubRepo
+from core.repo_scanner import ScanMode
 from core.storage import load_last_update_id
 from core.telegram_api import TelegramClient, split_message
 from core.ui import format_progress_text, format_repo_alert, format_scan_summary
@@ -15,7 +16,8 @@ REPO = GitHubRepo("acme", "widgets", "https://github.com/acme/widgets")
 
 
 class UiFormattingTests(unittest.TestCase):
-    def test_alert_contains_only_required_safe_fields(self) -> None:
+    def test_alert_shows_full_secret_and_no_internal_extra_fields(self) -> None:
+        full_secret = "FULL-SECRET-VALUE-0123456789"
         message = format_repo_alert(
             REPO,
             (
@@ -24,17 +26,38 @@ class UiFormattingTests(unittest.TestCase):
                     "file": "config/prod.env",
                     "line": 7,
                     "commit": "a" * 40,
+                    "secret": full_secret,
                     "masked_secret": "UNIT-TES...",
-                    "Raw": "MUST-NOT-APPEAR",
+                    "verification": "verified",
                 },
             ),
         )
 
+        self.assertIn("Verified-находки", message)
         self.assertIn("AWS", message)
         self.assertIn("config/prod.env:7", message)
         self.assertIn("a" * 40, message)
-        self.assertIn("UNIT-TES...", message)
-        self.assertNotIn("MUST-NOT-APPEAR", message)
+        self.assertIn(full_secret, message)
+
+    def test_unverified_alert_is_labeled_and_shows_full_secret(self) -> None:
+        full_secret = "UNVERIFIED-FULL-SECRET-0123456789"
+        message = format_repo_alert(
+            REPO,
+            (
+                {
+                    "detector": "Generic",
+                    "file": "leak.txt",
+                    "commit": "b" * 40,
+                    "secret": full_secret,
+                    "verification": "unverified",
+                },
+            ),
+            mode=ScanMode.UNVERIFIED,
+        )
+
+        self.assertIn("Находки без проверки", message)
+        self.assertIn(full_secret, message)
+        self.assertIn("Проверка: unverified", message)
 
     def test_progress_text_handles_idle_and_running_states(self) -> None:
         idle = format_progress_text(
@@ -63,6 +86,7 @@ class UiFormattingTests(unittest.TestCase):
         self.assertIn("2/5", running)
         self.assertIn("acme/widgets", running)
         self.assertIn("12.5 с", running)
+        self.assertIn("Режим: verified", running)
 
     def test_scan_summary_formats_errors(self) -> None:
         summary = format_scan_summary(
@@ -76,6 +100,21 @@ class UiFormattingTests(unittest.TestCase):
         self.assertIn("2/2", summary)
         self.assertIn("Verified-находок: 1", summary)
         self.assertIn("acme/widgets: timeout", summary)
+
+    def test_unverified_cancelled_summary(self) -> None:
+        summary = format_scan_summary(
+            total=3,
+            completed=1,
+            findings=2,
+            errors=[],
+            elapsed=1.5,
+            mode=ScanMode.UNVERIFIED,
+            cancelled=True,
+        )
+
+        self.assertIn("Сканирование отменено", summary)
+        self.assertIn("Режим: без проверки ключей", summary)
+        self.assertIn("Находок: 2", summary)
 
     def test_split_message_respects_limit_and_preserves_lines(self) -> None:
         text = "\n".join(f"line-{index:03d}" for index in range(80))

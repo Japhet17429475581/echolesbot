@@ -7,10 +7,13 @@ from enum import Enum
 from typing import Any
 
 from core.repo_list import GitHubRepo, RepoListError
+from core.repo_scanner import ScanMode
 
 
 class CallbackAction(str, Enum):
     ENTER_LINKS = "enter_links"
+    ENTER_LINKS_UNVERIFIED = "enter_links_unverified"
+    CANCEL_SCAN = "cancel_scan"
     STATUS = "status"
     RERUN = "rerun"
     HELP = "help"
@@ -36,7 +39,7 @@ def menu_text() -> str:
     return (
         "🦅 GitHawk\n"
         "Проверка GitHub-репозиториев через TruffleHog.\n\n"
-        "Выбери действие ниже или просто пришли ссылки одним сообщением — "
+        "Выбери режим и нажми кнопку ввода или просто пришли ссылки одним сообщением — "
         "по одной ссылке на строку."
     )
 
@@ -44,19 +47,30 @@ def menu_text() -> str:
 def help_text() -> str:
     return (
         "❓ Как пользоваться GitHawk\n\n"
-        "1. Нажми «📝 Ввести ссылки».\n"
+        "Доступны два режима:\n"
+        "• ✅ Ввести ссылки (verified) — TruffleHog проверяет ключи через API сервисов.\n"
+        "• 📋 Ввести ссылки (без проверки) — TruffleHog только ищет совпадения без live-проверки.\n\n"
+        "1. Нажми одну из кнопок ввода.\n"
         "2. Пришли ссылки одним сообщением: одна ссылка на строку.\n"
-        "3. Бот проверит репозитории и пришлёт только verified-находки.\n\n"
+        "3. Во время скана доступна кнопка «⏹ Отменить скан».\n\n"
         "Пример:\n"
         "https://github.com/owner/repository\n\n"
         "Также работают команды /scan, /status и /cancel.\n"
-        "В алертах показываются только первые 8 символов ключа."
+        "В Telegram ключ показывается полностью; в JSON сохраняется только маска."
     )
 
 
-def input_prompt_text() -> str:
+def input_prompt_text(mode: ScanMode = ScanMode.VERIFIED) -> str:
+    if mode is ScanMode.UNVERIFIED:
+        return (
+            "📋 Режим без проверки ключей.\n\n"
+            "Пришли ссылки одним сообщением, по одной ссылке на строку.\n"
+            "TruffleHog найдёт совпадения, но не будет проверять ключи через внешние API.\n\n"
+            "Например:\n"
+            "https://github.com/owner/repository"
+        )
     return (
-        "📝 Пришли ссылки одним сообщением, по одной ссылке на строку.\n\n"
+        "✅ Режим verified. Пришли ссылки одним сообщением, по одной ссылке на строку.\n\n"
         "Например:\n"
         "https://github.com/owner/repository"
     )
@@ -65,7 +79,8 @@ def input_prompt_text() -> str:
 def main_menu_keyboard() -> dict[str, Any]:
     return _keyboard(
         [
-            [_button("📝 Ввести ссылки", CallbackAction.ENTER_LINKS)],
+            [_button("✅ Ввести ссылки (verified)", CallbackAction.ENTER_LINKS)],
+            [_button("📋 Ввести ссылки (без проверки)", CallbackAction.ENTER_LINKS_UNVERIFIED)],
             [
                 _button("📊 Статус", CallbackAction.STATUS),
                 _button("🔁 Повторить", CallbackAction.RERUN),
@@ -85,14 +100,22 @@ def back_to_menu_keyboard() -> dict[str, Any]:
 
 def scan_started_keyboard() -> dict[str, Any]:
     return _keyboard(
-        [[_button("📊 Статус", CallbackAction.STATUS), _button("❓ Помощь", CallbackAction.HELP)]]
+        [
+            [_button("📊 Статус", CallbackAction.STATUS), _button("❓ Помощь", CallbackAction.HELP)],
+            [_button("⏹ Отменить скан", CallbackAction.CANCEL_SCAN)],
+        ]
     )
 
 
-def scan_finished_keyboard() -> dict[str, Any]:
+def scan_finished_keyboard(mode: ScanMode = ScanMode.VERIFIED) -> dict[str, Any]:
+    new_list_action = (
+        CallbackAction.ENTER_LINKS_UNVERIFIED
+        if mode is ScanMode.UNVERIFIED
+        else CallbackAction.ENTER_LINKS
+    )
     return _keyboard(
         [
-            [_button("🔁 Повторить", CallbackAction.RERUN), _button("📝 Новый список", CallbackAction.ENTER_LINKS)],
+            [_button("🔁 Повторить", CallbackAction.RERUN), _button("📝 Новый список", new_list_action)],
             [_button("📊 Статус", CallbackAction.STATUS), _button("🏠 Меню", CallbackAction.MENU)],
         ]
     )
@@ -101,7 +124,10 @@ def scan_finished_keyboard() -> dict[str, Any]:
 def status_keyboard(running: bool) -> dict[str, Any]:
     if running:
         return _keyboard(
-            [[_button("🔄 Обновить", CallbackAction.STATUS), _button("🏠 Меню", CallbackAction.MENU)]]
+            [
+                [_button("🔄 Обновить", CallbackAction.STATUS), _button("🏠 Меню", CallbackAction.MENU)],
+                [_button("⏹ Отменить скан", CallbackAction.CANCEL_SCAN)],
+            ]
         )
     return _keyboard(
         [
@@ -112,8 +138,20 @@ def status_keyboard(running: bool) -> dict[str, Any]:
     )
 
 
-def format_repo_alert(repo: GitHubRepo, findings: Sequence[Mapping[str, Any]]) -> str:
-    lines = [f"Verified-находки: {repo.url} ({len(findings)})"]
+def _display_secret(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return "[unavailable]"
+    cleaned = "".join(char for char in value if char in "\n\r\t" or char.isprintable())
+    return cleaned or "[unavailable]"
+
+
+def format_repo_alert(
+    repo: GitHubRepo,
+    findings: Sequence[Mapping[str, Any]],
+    mode: ScanMode = ScanMode.VERIFIED,
+) -> str:
+    title = "Verified-находки" if mode is ScanMode.VERIFIED else "Находки без проверки"
+    lines = [f"{title}: {repo.url} ({len(findings)})"]
     for index, finding in enumerate(findings, start=1):
         file_name = safe_field(finding.get("file"), 500)
         line_number = finding.get("line")
@@ -124,9 +162,11 @@ def format_repo_alert(repo: GitHubRepo, findings: Sequence[Mapping[str, Any]]) -
                 f"{index}. Детектор: {safe_field(finding.get('detector'), 100)}",
                 f"   Файл: {location}",
                 f"   Коммит: {safe_field(finding.get('commit'), 100)}",
-                f"   Ключ: {safe_field(finding.get('masked_secret'), 32)}",
+                f"   Ключ: {_display_secret(finding.get('secret'))}",
             ]
         )
+        if mode is ScanMode.UNVERIFIED:
+            lines.append(f"   Проверка: {safe_field(finding.get('verification', 'unverified'), 32)}")
     return "\n".join(lines)
 
 
@@ -147,11 +187,14 @@ def format_scan_summary(
     findings: int,
     errors: Sequence[str],
     elapsed: float,
+    mode: ScanMode = ScanMode.VERIFIED,
+    cancelled: bool = False,
 ) -> str:
     lines = [
-        "Сканирование завершено.",
+        "⏹ Сканирование отменено." if cancelled else "Сканирование завершено.",
+        "Режим: без проверки ключей" if mode is ScanMode.UNVERIFIED else "Режим: verified",
         f"Репозиториев обработано: {completed}/{total}",
-        f"Verified-находок: {findings}",
+        f"Находок: {findings}" if mode is ScanMode.UNVERIFIED else f"Verified-находок: {findings}",
         f"Ошибок сканирования: {len(errors)}",
         f"Время: {elapsed:.1f} с",
     ]
@@ -175,17 +218,20 @@ def format_progress_text(
     current_repo: str,
     elapsed_seconds: float,
     last_repo_count: int | None,
+    mode: ScanMode = ScanMode.VERIFIED,
 ) -> str:
     if not running:
         text = "📊 Сканирование сейчас не выполняется."
         if last_repo_count:
             text += f"\nПоследний список: {last_repo_count} реп."
         return text
+    finding_label = "Находок" if mode is ScanMode.UNVERIFIED else "Verified-находок"
     return (
         "⏳ Сканирование выполняется.\n"
+        f"Режим: {'без проверки ключей' if mode is ScanMode.UNVERIFIED else 'verified'}\n"
         f"Прогресс: {completed}/{total}\n"
         f"Текущий репозиторий: {safe_field(current_repo, 200)}\n"
-        f"Verified-находок: {findings}\n"
+        f"{finding_label}: {findings}\n"
         f"Ошибок: {errors}\n"
         f"Прошло: {elapsed_seconds:.1f} с"
     )

@@ -11,7 +11,7 @@ from typing import Any
 
 from core.config import Config
 from core.repo_list import GitHubRepo
-from core.repo_scanner import RepoScanResult, scan_repository
+from core.repo_scanner import RepoScanResult, ScanMode, scan_repository
 from core.telegram_api import TelegramTransport
 from core.ui import format_repo_alert, format_scan_summary, scan_finished_keyboard
 
@@ -23,6 +23,8 @@ ScanRepository = Callable[..., RepoScanResult]
 @dataclass(frozen=True)
 class ScanProgress:
     running: bool = False
+    mode: ScanMode = ScanMode.VERIFIED
+    cancelled: bool = False
     total: int = 0
     completed: int = 0
     findings: int = 0
@@ -43,24 +45,44 @@ class ScanManager:
         self._scanner = scanner if scanner is not None else scan_repository
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._cancel_event = threading.Event()
         self._progress = ScanProgress()
 
-    def start(self, repos: Sequence[GitHubRepo], chat_id: str) -> bool:
+    def start(
+        self,
+        repos: Sequence[GitHubRepo],
+        chat_id: str,
+        mode: ScanMode = ScanMode.VERIFIED,
+    ) -> bool:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
+            cancel_event = threading.Event()
+            self._cancel_event = cancel_event
             self._progress = ScanProgress(
                 running=True,
+                mode=mode,
                 total=len(repos),
                 started_at=time.monotonic(),
             )
             self._thread = threading.Thread(
                 target=self._run,
-                args=(tuple(repos), chat_id),
+                args=(tuple(repos), chat_id, mode, cancel_event),
                 name="githawk-scanner",
                 daemon=True,
             )
             self._thread.start()
+            return True
+
+    def cancel(self) -> bool:
+        with self._lock:
+            if (
+                not self._progress.running
+                or self._thread is None
+                or not self._thread.is_alive()
+            ):
+                return False
+            self._cancel_event.set()
             return True
 
     def is_running(self) -> bool:
@@ -81,14 +103,24 @@ class ScanManager:
         with self._lock:
             self._progress = replace(self._progress, **changes)
 
-    def _run(self, repos: tuple[GitHubRepo, ...], chat_id: str) -> None:
+    def _run(
+        self,
+        repos: tuple[GitHubRepo, ...],
+        chat_id: str,
+        mode: ScanMode,
+        cancel_event: threading.Event,
+    ) -> None:
         started = time.monotonic()
         errors: list[str] = []
         completed = 0
         findings_count = 0
+        cancelled = False
 
         try:
             for index, repo in enumerate(repos, start=1):
+                if cancel_event.is_set():
+                    cancelled = True
+                    break
                 self._update_progress(current_repo=repo.full_name)
                 LOGGER.info("Scanning %s (%d/%d)", repo.full_name, index, len(repos))
                 try:
@@ -98,13 +130,22 @@ class ScanManager:
                         github_token=self._config.github_token,
                         timeout=self._config.scan_timeout,
                         trufflehog_bin=self._config.trufflehog_bin,
+                        mode=mode,
+                        cancel_event=cancel_event,
                     )
                 except Exception as exc:
+                    if cancel_event.is_set():
+                        cancelled = True
+                        break
                     LOGGER.error("Repository scan failed for %s (%s)", repo.full_name, type(exc).__name__)
                     errors.append(f"{repo.full_name}: внутренняя ошибка сканирования")
                     completed += 1
                     self._update_progress(completed=completed, errors=len(errors))
                     continue
+
+                if result.status == "cancelled" or cancel_event.is_set():
+                    cancelled = True
+                    break
 
                 findings_count += len(result.findings)
                 completed += 1
@@ -118,7 +159,7 @@ class ScanManager:
                 )
 
                 if result.findings:
-                    self._telegram.send_message(chat_id, format_repo_alert(repo, result.findings))
+                    self._telegram.send_message(chat_id, format_repo_alert(repo, result.findings, mode=mode))
         except Exception as exc:
             LOGGER.error("Scan worker failed unexpectedly (%s)", type(exc).__name__)
             errors.append("сканер: непредвиденная ошибка")
@@ -126,6 +167,7 @@ class ScanManager:
             elapsed = time.monotonic() - started
             self._update_progress(
                 running=False,
+                cancelled=cancelled,
                 completed=completed,
                 findings=findings_count,
                 errors=len(errors),
@@ -137,5 +179,7 @@ class ScanManager:
                 findings=findings_count,
                 errors=errors,
                 elapsed=elapsed,
+                mode=mode,
+                cancelled=cancelled,
             )
-            self._telegram.send_message(chat_id, summary, reply_markup=scan_finished_keyboard())
+            self._telegram.send_message(chat_id, summary, reply_markup=scan_finished_keyboard(mode))

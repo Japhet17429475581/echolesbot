@@ -8,6 +8,7 @@ from unittest import mock
 from core.bot_app import BotApp, MAX_REMEMBERED_CHATS
 from core.config import BASE_DIR, ConfigError, load_config
 from core.repo_list import GitHubRepo
+from core.repo_scanner import ScanMode
 from core.scan_manager import ScanProgress
 
 
@@ -54,12 +55,18 @@ class FakeManager:
         self.started: list[tuple[list, str]] = []
         self.current_progress = ScanProgress()
         self.start_result = True
+        self.cancel_result = True
+        self.cancel_calls = 0
 
-    def start(self, repos, chat_id: str) -> bool:
+    def start(self, repos, chat_id: str, mode: ScanMode = ScanMode.VERIFIED) -> bool:
         if not self.start_result:
             return False
-        self.started.append((list(repos), chat_id))
+        self.started.append((list(repos), chat_id, mode))
         return True
+
+    def cancel(self) -> bool:
+        self.cancel_calls += 1
+        return self.cancel_result
 
     def progress(self) -> ScanProgress:
         return self.current_progress
@@ -77,9 +84,10 @@ class BotAppTests(unittest.TestCase):
         buttons = _buttons(message["reply_markup"])
         self.assertEqual(
             {button["callback_data"] for button in buttons},
-            {"enter_links", "status", "rerun", "help"},
+            {"enter_links", "enter_links_unverified", "status", "rerun", "help"},
         )
-        self.assertTrue(any("📝 Ввести ссылки" == button["text"] for button in buttons))
+        self.assertTrue(any("Ввести ссылки (verified)" in button["text"] for button in buttons))
+        self.assertTrue(any("без проверки" in button["text"] for button in buttons))
 
     def test_manual_multiline_links_are_parsed_and_scanned_with_buttons(self) -> None:
         telegram = FakeTelegram()
@@ -101,18 +109,19 @@ class BotAppTests(unittest.TestCase):
         )
 
         self.assertEqual(len(manager.started), 1)
-        repos, chat_id = manager.started[0]
+        repos, chat_id, mode = manager.started[0]
         self.assertEqual(
             [repo.url for repo in repos],
             ["https://github.com/Owner/One", "https://github.com/Owner/Two"],
         )
         self.assertEqual(chat_id, "42")
+        self.assertEqual(mode, ScanMode.VERIFIED)
         self.assertTrue(any("Принял ссылок: 2" in item["text"] for item in telegram.messages))
         self.assertTrue(any("Пропущено некорректных строк: 1" in item["text"] for item in telegram.messages))
         confirmation = telegram.messages[-1]
         self.assertEqual(
             {button["callback_data"] for button in _buttons(confirmation["reply_markup"])},
-            {"status", "help"},
+            {"status", "help", "cancel_scan"},
         )
 
     def test_scan_command_prompts_with_cancel_button(self) -> None:
@@ -149,6 +158,81 @@ class BotAppTests(unittest.TestCase):
         self.assertEqual(edited["message_id"], 10)
         self.assertIn("Пришли ссылки одним сообщением", edited["text"])
         self.assertEqual(_buttons(edited["reply_markup"])[0]["callback_data"], "menu")
+
+    def test_unverified_button_prompts_and_starts_unverified_scan(self) -> None:
+        telegram = FakeTelegram()
+        manager = FakeManager()
+        app = BotApp(telegram, manager)
+
+        app.handle_update(
+            {
+                "callback_query": {
+                    "id": "callback-unverified",
+                    "data": "enter_links_unverified",
+                    "message": {"message_id": 20, "chat": {"id": 42}},
+                }
+            }
+        )
+        self.assertIn("Режим без проверки ключей", telegram.edits[-1]["text"])
+
+        app.handle_update(
+            {
+                "update_id": 2,
+                "message": {"chat": {"id": 42}, "text": "https://github.com/Owner/One"},
+            }
+        )
+
+        self.assertEqual(manager.started[0][2], ScanMode.UNVERIFIED)
+        self.assertIn("Режим: без проверки", telegram.messages[-1]["text"])
+
+        app.handle_update(
+            {
+                "callback_query": {
+                    "id": "callback-rerun-raw",
+                    "data": "rerun",
+                    "message": {"message_id": 23, "chat": {"id": 42}},
+                }
+            }
+        )
+        self.assertEqual(manager.started[1][2], ScanMode.UNVERIFIED)
+
+    def test_cancel_scan_button_stops_active_scan(self) -> None:
+        telegram = FakeTelegram()
+        manager = FakeManager()
+        app = BotApp(telegram, manager)
+
+        app.handle_update(
+            {
+                "callback_query": {
+                    "id": "callback-cancel",
+                    "data": "cancel_scan",
+                    "message": {"message_id": 21, "chat": {"id": 42}},
+                }
+            }
+        )
+
+        self.assertEqual(manager.cancel_calls, 1)
+        self.assertEqual(telegram.callback_answers[-1], ("callback-cancel", "Останавливаю скан"))
+        self.assertIn("Останавливаю скан", telegram.edits[-1]["text"])
+
+    def test_cancel_button_reports_when_scan_is_not_running(self) -> None:
+        telegram = FakeTelegram()
+        manager = FakeManager()
+        manager.cancel_result = False
+        app = BotApp(telegram, manager)
+
+        app.handle_update(
+            {
+                "callback_query": {
+                    "id": "callback-cancel-idle",
+                    "data": "cancel_scan",
+                    "message": {"message_id": 22, "chat": {"id": 42}},
+                }
+            }
+        )
+
+        self.assertEqual(telegram.callback_answers[-1], ("callback-cancel-idle", "Скан уже не выполняется"))
+        self.assertIn("не выполняется", telegram.edits[-1]["text"])
 
     def test_status_button_edits_message_with_progress(self) -> None:
         telegram = FakeTelegram()
@@ -203,6 +287,7 @@ class BotAppTests(unittest.TestCase):
 
         self.assertEqual(len(manager.started), 2)
         self.assertEqual(manager.started[1][0][0].url, "https://github.com/Owner/One")
+        self.assertEqual(manager.started[1][2], ScanMode.VERIFIED)
         self.assertEqual(telegram.callback_answers[-1], ("callback-3", "Повторяю скан"))
         self.assertIn("Повторно запускаю скан", telegram.edits[-1]["text"])
 
@@ -222,7 +307,7 @@ class BotAppTests(unittest.TestCase):
 
         edited = telegram.edits[-1]
         self.assertIn("🦅 GitHawk", edited["text"])
-        self.assertEqual(len(_buttons(edited["reply_markup"])), 4)
+        self.assertEqual(len(_buttons(edited["reply_markup"])), 5)
 
     def test_scan_command_accepts_links_on_the_same_message(self) -> None:
         telegram = FakeTelegram()
@@ -276,11 +361,11 @@ class BotAppTests(unittest.TestCase):
         app = BotApp(FakeTelegram(), FakeManager())
         repo = GitHubRepo("owner", "repo", "https://github.com/owner/repo")
         for index in range(MAX_REMEMBERED_CHATS + 5):
-            app._remember_repos(str(index), (repo,))
+            app._remember_scan(str(index), (repo,), ScanMode.VERIFIED)
 
-        self.assertEqual(len(app._last_repos), MAX_REMEMBERED_CHATS)
-        self.assertIsNone(app._last_repos_for("0"))
-        self.assertIsNotNone(app._last_repos_for(str(MAX_REMEMBERED_CHATS + 4)))
+        self.assertEqual(len(app._last_scans), MAX_REMEMBERED_CHATS)
+        self.assertIsNone(app._last_scan_for("0"))
+        self.assertIsNotNone(app._last_scan_for(str(MAX_REMEMBERED_CHATS + 4)))
 
 
 class ConfigTests(unittest.TestCase):
