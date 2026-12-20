@@ -14,19 +14,13 @@ import tempfile
 import threading
 import time
 from typing import Any
-from urllib.parse import quote
 
 import requests
-from dotenv import load_dotenv
 
 from core.repo_list import (
     GitHubRepo,
-    MAX_REPOS_FILE_BYTES,
     RepoListError,
-    RepoListReadError,
-    load_repo_list,
     parse_repo_lines,
-    save_repo_list,
 )
 from core.repo_scanner import RepoScanResult, scan_repository
 
@@ -38,7 +32,7 @@ _CHAT_ID_RE = re.compile(r"^-?\d+$")
 
 
 class ConfigError(ValueError):
-    """Raised when the .env configuration is incomplete or invalid."""
+    """Raised when required host environment variables are missing or invalid."""
 
 
 @dataclass(frozen=True)
@@ -46,7 +40,6 @@ class Config:
     telegram_bot_token: str
     allowed_chat_ids: frozenset[str]
     github_token: str
-    repos_file: Path
     results_dir: Path
     state_dir: Path
     scan_timeout: int
@@ -73,11 +66,9 @@ def _resolve_path(env_name: str, default: Path) -> Path:
 
 
 def load_config() -> Config:
-    load_dotenv(BASE_DIR / ".env")
-
     telegram_token = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "").strip()
     if not telegram_token:
-        raise ConfigError("TELEGRAM_BOT_TOKEN не задан в .env")
+        raise ConfigError("TELEGRAM_BOT_TOKEN не задан в окружении")
 
     raw_chat_ids = (
         os.getenv("TELEGRAM_CHAT_ID")
@@ -86,13 +77,13 @@ def load_config() -> Config:
     ).strip()
     chat_ids = [item.strip() for item in raw_chat_ids.split(",") if item.strip()]
     if not chat_ids:
-        raise ConfigError("TELEGRAM_CHAT_ID не задан в .env")
+        raise ConfigError("TELEGRAM_CHAT_ID не задан в окружении")
     if any(not _CHAT_ID_RE.fullmatch(chat_id) for chat_id in chat_ids):
         raise ConfigError("TELEGRAM_CHAT_ID должен быть числовым ID чата")
 
     github_token = (os.getenv("GITHUB_TOKEN") or "").strip()
     if not github_token:
-        raise ConfigError("GITHUB_TOKEN не задан в .env")
+        raise ConfigError("GITHUB_TOKEN не задан в окружении")
 
     raw_timeout = (os.getenv("SCAN_TIMEOUT_SECONDS") or "1800").strip()
     try:
@@ -110,7 +101,6 @@ def load_config() -> Config:
         telegram_bot_token=telegram_token,
         allowed_chat_ids=frozenset(chat_ids),
         github_token=github_token,
-        repos_file=_resolve_path("REPOS_FILE", BASE_DIR / "repos.txt"),
         results_dir=_resolve_path("RESULTS_DIR", BASE_DIR / "results"),
         state_dir=_resolve_path("STATE_DIR", BASE_DIR / "state"),
         scan_timeout=scan_timeout,
@@ -217,7 +207,6 @@ class TelegramClient:
 
     def __init__(self, token: str) -> None:
         self._base_url = f"https://api.telegram.org/bot{token}"
-        self._file_base_url = f"https://api.telegram.org/file/bot{token}"
 
     def _post(self, method: str, data: dict[str, Any], timeout: int) -> Any | None:
         try:
@@ -270,36 +259,6 @@ class TelegramClient:
             if not delivered:
                 return False
         return True
-
-    def download_file(self, file_id: str, max_bytes: int) -> bytes | None:
-        file_info = self._post("getFile", {"file_id": file_id}, timeout=20)
-        if not isinstance(file_info, dict) or not isinstance(file_info.get("file_path"), str):
-            return None
-
-        file_path = quote(file_info["file_path"], safe="/")
-        try:
-            with requests.get(f"{self._file_base_url}/{file_path}", stream=True, timeout=30) as response:
-                if response.status_code != 200:
-                    logging.warning("Telegram file download failed (HTTP %s)", response.status_code)
-                    return None
-                content_length = response.headers.get("Content-Length", "")
-                if content_length.isdigit() and int(content_length) > max_bytes:
-                    return None
-
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in response.iter_content(chunk_size=8192):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        return None
-                    chunks.append(chunk)
-                return b"".join(chunks)
-        except requests.RequestException as exc:
-            logging.warning("Telegram file download failed (%s)", type(exc).__name__)
-            return None
-
 
 class ScanManager:
     def __init__(self, config: Config, telegram: TelegramClient) -> None:
@@ -436,12 +395,14 @@ class BotApp:
     def _help_text(self) -> str:
         return (
             "GitHawk: проверка GitHub-репозиториев через TruffleHog.\n\n"
+            "Как запустить скан:\n"
+            "Отправь ссылки одним сообщением, по одной ссылке на строку. "
+            "Или отправь /scan и затем пришли список следующим сообщением.\n\n"
             "Команды:\n"
-            "/scan — запустить скан URL из repos.txt\n"
+            "/scan — принять список ссылок\n"
             "/status — показать текущий прогресс\n"
             "/help — эта справка\n\n"
-            "Можно отправить документ с именем repos.txt: один HTTPS-URL GitHub на строку. "
-            "После загрузки скан запустится автоматически.\n\n"
+            "Формат ссылки: https://github.com/owner/repository\n"
             "В алертах показывается только первые 8 символов ключа."
         )
 
@@ -465,88 +426,26 @@ class BotApp:
             ),
         )
 
-    def _start_scan_from_file(self, chat_id: str) -> None:
-        try:
-            parsed = load_repo_list(self._config.repos_file)
-        except RepoListReadError as exc:
-            self._telegram.send_message(
-                chat_id,
-                f"Не удалось прочитать repos.txt: {exc}. Загрузите файл документом repos.txt.",
-            )
-            return
-
+    def _start_manual_scan(self, chat_id: str, text: str) -> None:
+        parsed = parse_repo_lines(text)
         errors_text = format_parse_errors(parsed.errors)
         if errors_text:
             self._telegram.send_message(chat_id, errors_text)
 
         if not parsed.repos:
-            self._telegram.send_message(chat_id, "В repos.txt нет валидных ссылок GitHub.")
+            self._telegram.send_message(
+                chat_id,
+                "Не нашёл валидных ссылок GitHub. Пришли по одной HTTPS-ссылке на строку.",
+            )
             return
 
         if self._manager.start(list(parsed.repos), chat_id):
             self._telegram.send_message(
                 chat_id,
-                f"Запускаю скан репозиториев: {len(parsed.repos)}. Прогресс: /status",
+                f"Принял ссылок: {len(parsed.repos)}. Запускаю скан. Прогресс: /status",
             )
         else:
-            self._telegram.send_message(chat_id, "Скан уже выполняется. Новый запуск не начат.")
-
-    def _handle_document(self, chat_id: str, document: object) -> None:
-        if not isinstance(document, dict):
-            return
-        file_name = str(document.get("file_name") or "")
-        if file_name.casefold() != "repos.txt":
-            self._telegram.send_message(chat_id, "Отправьте документ с именем repos.txt.")
-            return
-
-        file_id = document.get("file_id")
-        if not isinstance(file_id, str):
-            self._telegram.send_message(chat_id, "Telegram не передал file_id документа.")
-            return
-
-        file_size = document.get("file_size")
-        if isinstance(file_size, int) and file_size > MAX_REPOS_FILE_BYTES:
-            self._telegram.send_message(chat_id, "repos.txt слишком большой. Максимум: 256 КБ.")
-            return
-
-        data = self._telegram.download_file(file_id, MAX_REPOS_FILE_BYTES)
-        if data is None:
-            self._telegram.send_message(chat_id, "Не удалось скачать repos.txt (максимум 256 КБ).")
-            return
-
-        try:
-            text = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            self._telegram.send_message(chat_id, "repos.txt должен быть в кодировке UTF-8.")
-            return
-
-        parsed = parse_repo_lines(text)
-        if not parsed.repos:
-            errors_text = format_parse_errors(parsed.errors)
-            message = "В repos.txt нет валидных ссылок GitHub."
-            if errors_text:
-                message = f"{message}\n\n{errors_text}"
-            self._telegram.send_message(chat_id, message)
-            return
-
-        try:
-            save_repo_list(self._config.repos_file, parsed.repos)
-        except OSError as exc:
-            logging.error("Could not save repos.txt (%s)", type(exc).__name__)
-            self._telegram.send_message(chat_id, "Не удалось сохранить repos.txt на сервере.")
-            return
-
-        lines = [f"repos.txt сохранён. Валидных ссылок: {len(parsed.repos)}."]
-        errors_text = format_parse_errors(parsed.errors)
-        if errors_text:
-            lines.extend(["", errors_text])
-
-        if self._manager.start(list(parsed.repos), chat_id):
-            lines.extend(["", f"Запускаю скан. Прогресс: /status"])
-        else:
-            lines.extend(["", "Скан уже выполняется; новый запуск не начат."])
-
-        self._telegram.send_message(chat_id, "\n".join(lines))
+            self._telegram.send_message(chat_id, "Скан уже выполняется. Новый список не запущен.")
 
     def handle_update(self, update: dict[str, Any]) -> None:
         message = update.get("message")
@@ -563,23 +462,38 @@ class BotApp:
             return
 
         text = message.get("text")
-        if isinstance(text, str) and text.strip():
-            command_token = text.strip().split(maxsplit=1)[0]
-            command = command_token.split("@", 1)[0].lower()
-            if command in {"/start", "/help"}:
-                self._telegram.send_message(chat_id, self._help_text())
-            elif command == "/scan":
-                self._start_scan_from_file(chat_id)
-            elif command == "/status":
-                self._send_progress(chat_id)
-            elif command.startswith("/"):
-                self._telegram.send_message(chat_id, "Неизвестная команда. Используйте /help.")
-            else:
-                self._telegram.send_message(chat_id, "Отправьте repos.txt или команду /scan.")
+        if not isinstance(text, str) or not text.strip():
             return
 
-        if "document" in message:
-            self._handle_document(chat_id, message.get("document"))
+        raw_text = text.strip()
+        lines = raw_text.splitlines()
+        first_parts = lines[0].strip().split(maxsplit=1)
+        command_token = first_parts[0]
+        command = command_token.split("@", 1)[0].lower()
+
+        if command in {"/start", "/help"}:
+            self._telegram.send_message(chat_id, self._help_text())
+            return
+        if command == "/status":
+            self._send_progress(chat_id)
+            return
+        if command == "/scan":
+            inline_links = first_parts[1].split() if len(first_parts) > 1 else []
+            payload = "\n".join([*inline_links, *lines[1:]]).strip()
+            if payload:
+                self._start_manual_scan(chat_id, payload)
+            else:
+                self._telegram.send_message(
+                    chat_id,
+                    "Пришли ссылки одним сообщением, по одной на строку. "
+                    "Например:\nhttps://github.com/owner/repository",
+                )
+            return
+        if command.startswith("/"):
+            self._telegram.send_message(chat_id, "Неизвестная команда. Используйте /help.")
+            return
+
+        self._start_manual_scan(chat_id, raw_text)
 
 
 def run_polling(client: TelegramClient, app: BotApp, state_dir: Path) -> None:

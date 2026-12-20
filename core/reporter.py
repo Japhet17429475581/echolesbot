@@ -3,12 +3,9 @@ import requests
 from datetime import datetime
 from urllib.parse import quote
 from collections import defaultdict
-from dotenv import load_dotenv
 from discord_webhook import DiscordWebhook
 from core.risk_engine import classify
 from utils.secrets import mask_secret
-
-load_dotenv("config/secrets.env")
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")

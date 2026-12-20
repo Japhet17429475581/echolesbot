@@ -1,15 +1,6 @@
-from pathlib import Path
-import tempfile
 import unittest
 
-from core.repo_list import (
-    GitHubRepo,
-    RepoListReadError,
-    load_repo_list,
-    parse_github_repo,
-    parse_repo_lines,
-    save_repo_list,
-)
+from core.repo_list import GitHubRepo, parse_github_repo, parse_repo_lines
 
 
 class GitHubRepoParsingTests(unittest.TestCase):
@@ -57,29 +48,5 @@ class GitHubRepoParsingTests(unittest.TestCase):
         self.assertEqual(result.errors[0].line, 5)
 
 
-class RepoListStorageTests(unittest.TestCase):
-    def test_save_and_load_roundtrip(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "nested" / "repos.txt"
-            repos = [
-                GitHubRepo("owner-one", "repo-one", "https://github.com/owner-one/repo-one"),
-                GitHubRepo("owner-two", "repo-two", "https://github.com/owner-two/repo-two"),
-            ]
-
-            save_repo_list(path, repos)
-            loaded = load_repo_list(path)
-
-            self.assertEqual(loaded.repos, tuple(repos))
-            self.assertEqual(loaded.errors, ())
-            self.assertEqual(
-                path.read_text(encoding="utf-8"),
-                "https://github.com/owner-one/repo-one\nhttps://github.com/owner-two/repo-two\n",
-            )
-
-    def test_load_rejects_binary_data(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = Path(temp_dir) / "repos.txt"
-            path.write_bytes(b"\xff\xfe\x00")
-
-            with self.assertRaises(RepoListReadError):
-                load_repo_list(path)
+if __name__ == "__main__":
+    unittest.main()

@@ -1,30 +1,74 @@
 # GitHawk Verified Scanner — Telegram-форк
 
-Лёгкий Telegram-бот на Python 3.10+, который читает список GitHub-репозиториев из `repos.txt`, проверяет их через TruffleHog и присылает только подтверждённые (`verified`) находки. Бот работает через long polling и не требует публичного HTTPS-домена.
+Лёгкий Telegram-бот на Python 3.10+, который принимает ссылки на GitHub-репозитории обычным текстовым сообщением, проверяет их через TruffleHog и присылает только подтверждённые (`verified`) находки. Бот работает через long polling и не требует публичного HTTPS-домена.
+
+Приложение не читает `.env` и другие файлы конфигурации. Все параметры берутся из переменных окружения процесса, которые задаются на хосте.
 
 ## Что изменено относительно GitHawk
 
-- Список репозиториев формируется из `repos.txt` (`bot.py`, `core/repo_list.py`) вместо перечисления репозиториев GitHub-организации.
-- Искусственного лимита на число репозиториев нет. Лимит `max_repos` в legacy-модуле `core/github_repos.py` отключён по умолчанию.
+- Вместо списка репозиториев GitHub-организации пользователь отправляет боту ссылки вручную: по одной HTTPS-ссылке на строку.
+- Загрузка документов и файл `repos.txt` не используются.
+- Искусственного лимита на число репозиториев нет. Ограничение задаёт только максимальный размер одного сообщения Telegram.
 - TruffleHog запускается отдельно для каждого URL командой:
 
   ```bash
   trufflehog github --repo <URL> --results=verified --exclude-detectors=Lob --json
   ```
 
-- `GITHUB_TOKEN` передаётся TruffleHog через переменную окружения, а не через аргументы командной строки. Telegram-токены в окружение дочернего процесса не передаются.
+- `GITHUB_TOKEN` передаётся TruffleHog через переменную окружения, а не через аргументы командной строки. Telegram-токены и остальные переменные хоста в дочерний процесс не передаются.
 - Результаты сохраняются по одному JSON-файлу на репозиторий в `results/`. Сырой ключ удаляется сразу после вычисления маски и не попадает в JSON, логи или Telegram.
 - Telegram-алерты содержат только тип детектора, файл со строкой, коммит и маску ключа: первые 8 символов для ключей длиннее 8 символов, иначе `[redacted]`.
-- Legacy-модули `scanners/trufflehog.py` и `core/reporter.py` также обновлены: только verified-результаты, нужные флаги и маскировка секретов.
 
-## Команды бота
+## Как отправить ссылки
 
-- `/scan` — прочитать локальный `repos.txt` и запустить скан;
+Поддерживаются три варианта:
+
+1. Отправить список одним сообщением, каждая ссылка с новой строки:
+
+   ```text
+   https://github.com/owner/repository-one
+   https://github.com/owner/repository-two
+   ```
+
+2. Отправить `/scan`, а затем следующим сообщением прислать ссылки столбиком.
+3. Отправить `/scan` и ссылки в одном сообщении:
+
+   ```text
+   /scan https://github.com/owner/repository-one
+   https://github.com/owner/repository-two
+   ```
+
+После получения списка бот сразу запускает сканирование. Пустые строки, комментарии с `#` и дубликаты игнорируются. Некорректные строки пропускаются с указанием номера строки; валидные ссылки при этом сканируются.
+
+Другие команды:
+
 - `/status` — показать текущий прогресс;
-- `/help` — справка;
-- отправить документ с именем `repos.txt` — бот проверит ссылки, атомарно сохранит файл и сразу запустит скан.
+- `/help`, `/start` — справка.
 
-Формат `repos.txt`: один HTTPS-URL вида `https://github.com/OWNER/REPOSITORY` на строку. Пустые строки, комментарии с `#` и дубликаты игнорируются. Ссылки с веткой, query-параметрами, логином/паролем или другим доменом отклоняются.
+Бот принимает только сообщения из чатов, перечисленных в `TELEGRAM_CHAT_ID`. Сообщения из остальных чатов игнорируются.
+
+## Переменные окружения
+
+Обязательные:
+
+```bash
+export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
+export TELEGRAM_CHAT_ID='123456789'
+export GITHUB_TOKEN='github_classic_pat'
+```
+
+- `TELEGRAM_BOT_TOKEN` — токен бота от [@BotFather](https://t.me/BotFather).
+- `TELEGRAM_CHAT_ID` — твой числовой Telegram chat ID. Он одновременно является адресом для алертов и списком разрешённых чатов. Несколько ID можно указать через запятую. Узнать ID можно через [@userinfobot](https://t.me/userinfobot).
+- `GITHUB_TOKEN` — GitHub classic PAT с минимальными правами чтения: `public_repo` для публичных репозиториев или `repo` для приватных. Права записи и административные права не нужны.
+
+Необязательные:
+
+- `SCAN_TIMEOUT_SECONDS` — таймаут одного репозитория, по умолчанию `1800`;
+- `TRUFFLEHOG_BIN` — путь или имя бинарника TruffleHog, по умолчанию `trufflehog`;
+- `RESULTS_DIR` — каталог JSON-результатов, по умолчанию `results` относительно каталога проекта;
+- `STATE_DIR` — каталог состояния Telegram long polling, по умолчанию `state`.
+
+Бот не загружает `.env`, `config/secrets.env` и другие файлы. Значения читаются непосредственно из окружения процесса через `os.environ`.
 
 ## Требования
 
@@ -32,7 +76,7 @@
 - Git 2.20+;
 - TruffleHog v3 в `PATH`;
 - исходящий HTTPS с VPS к GitHub, Telegram API и сервисам, которые TruffleHog использует для проверки ключей;
-- системное время, синхронизированное через NTP (нужно для HTTPS и Telegram).
+- системное время, синхронизированное через NTP.
 
 ## Быстрый старт
 
@@ -45,40 +89,14 @@ python3 -m venv .venv
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 
-cp .env.example .env
-cp repos.txt.example repos.txt
-chmod 600 .env repos.txt
-```
+export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
+export TELEGRAM_CHAT_ID='123456789'
+export GITHUB_TOKEN='github_classic_pat'
 
-Заполните `.env`:
-
-```env
-TELEGRAM_BOT_TOKEN=123456789:токен_от_BotFather
-TELEGRAM_CHAT_ID=123456789
-GITHUB_TOKEN=github_classic_pat
-SCAN_TIMEOUT_SECONDS=1800
-```
-
-- `TELEGRAM_BOT_TOKEN` — токен бота от [@BotFather](https://t.me/BotFather).
-- `TELEGRAM_CHAT_ID` — ваш числовой Telegram chat ID. Он одновременно является адресом для алертов и списком разрешённых чатов; сообщения из других чатов игнорируются. Для нескольких ID можно указать их через запятую. Узнать ID можно, например, через [@userinfobot](https://t.me/userinfobot).
-- `GITHUB_TOKEN` — GitHub classic PAT. Для публичных репозиториев достаточно минимальных прав чтения (`public_repo`), для приватных нужен доступ на чтение (`repo`). Не выдавайте права записи и административные права. TruffleHog GitHub source использует этот токен через `GITHUB_TOKEN`.
-- `SCAN_TIMEOUT_SECONDS` — таймаут одного репозитория, по умолчанию 1800 секунд.
-
-Заполните `repos.txt`:
-
-```text
-https://github.com/owner/repository-one
-https://github.com/owner/repository-two
-```
-
-Проверьте установку TruffleHog и запустите бота:
-
-```bash
-trufflehog --version
 python bot.py
 ```
 
-После запуска отправьте боту `/start` или `/scan`. Если хотите управлять списком прямо из Telegram, отправьте документ `repos.txt` — после загрузки скан стартует автоматически.
+После запуска отправь боту `/start` или сразу пришли ссылки столбиком.
 
 ## Результаты
 
@@ -103,7 +121,7 @@ python bot.py
 }
 ```
 
-Поля `Raw`, `Redacted`, `Secret`, `ExtraData` и `StructuredData` не сохраняются. Префикс ключа тоже является чувствительной информацией, поэтому каталоги `results/`, `state/`, файлы `.env` и `repos.txt` должны быть доступны только пользователю сервиса (`chmod 700 results state`, `chmod 600 .env repos.txt`).
+Поля `Raw`, `Redacted`, `RawV2`, `Secret`, `ExtraData` и `StructuredData` не сохраняются. Префикс ключа тоже является чувствительной информацией, поэтому каталоги `results/` и `state/` должны быть доступны только пользователю сервиса (`chmod 700 results state`).
 
 ## Запуск через systemd на VPS
 
@@ -116,29 +134,33 @@ sudo apt install -y git python3 python3-venv python3-pip curl
 # Официальный установщик TruffleHog
 curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh \
   | sudo sh -s -- -b /usr/local/bin
+
 trufflehog --version
+git --version
 
 sudo useradd --system --create-home --shell /usr/sbin/nologin githawk
-sudo mkdir -p /opt/githawk/app
-sudo chown -R githawk:githawk /opt/githawk
+sudo install -d -o githawk -g githawk /opt/githawk
 
-sudo -u githawk git clone <URL_ВАШЕГО_ФОРКА> /opt/githawk/app
+sudo -u githawk git clone \
+  --branch custom-telegram-scanner \
+  https://github.com/<USER>/Githawk.git \
+  /opt/githawk/app
+
 cd /opt/githawk/app
 sudo -u githawk python3 -m venv .venv
 sudo -u githawk .venv/bin/pip install -r requirements.txt
-
-sudo -u githawk cp .env.example .env
-sudo -u githawk cp repos.txt.example repos.txt
-sudo -u githawk chmod 600 .env repos.txt
-sudo -u githawk nano .env
-sudo -u githawk nano repos.txt
+sudo -u githawk mkdir -p results state
+sudo -u githawk chmod 700 results state
 
 sudo cp deploy/githawk-bot.service /etc/systemd/system/githawk-bot.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now githawk-bot
+
 sudo systemctl status githawk-bot --no-pager
 sudo journalctl -u githawk-bot -f
 ```
+
+Сервис должен получить `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` и `GITHUB_TOKEN` из окружения, настроенного на хосте. Приложение не создаёт и не читает `.env`. Если systemd на хосте не передаёт эти переменные автоматически, добавь их штатным для твоего хоста способом, например через `Environment=` в drop-in `systemctl edit githawk-bot`; значения остаются в конфигурации хоста и не попадают в репозиторий.
 
 Логи содержат только имена репозиториев, статусы и типы ошибок. Токены и сырые ключи туда не записываются.
 
@@ -148,4 +170,4 @@ sudo journalctl -u githawk-bot -f
 python -m unittest discover -s tests -v
 ```
 
-Тесты используют подменённый запуск TruffleHog и проверяют флаги команды, фильтрацию `Verified`, исключение `Lob`, маскировку и отсутствие сырых ключей в JSON и сообщениях.
+Тесты используют подменённый запуск TruffleHog и проверяют ручной ввод ссылок, чтение переменных окружения, флаги команды, фильтрацию `Verified`, исключение `Lob`, маскировку и отсутствие сырых ключей в JSON и сообщениях.

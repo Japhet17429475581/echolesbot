@@ -11,25 +11,24 @@ if ! command -v trufflehog >/dev/null 2>&1; then
     exit 1
 fi
 
-if command -v git >/dev/null 2>&1; then
-    echo "git: $(git --version)"
-else
+if ! command -v git >/dev/null 2>&1; then
     echo "git is required by TruffleHog" >&2
     exit 1
 fi
 
+missing=0
+for name in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID GITHUB_TOKEN; do
+    if [ -z "${!name:-}" ]; then
+        echo "Environment variable is not set: $name" >&2
+        missing=1
+    fi
+done
+
+if [ "$missing" -ne 0 ]; then
+    echo "Export the required host environment variables and run setup again." >&2
+    exit 1
+fi
+
 python3 -m pip install -r requirements.txt
-
-if [ ! -f .env ]; then
-    cp .env.example .env
-    chmod 600 .env
-    echo "Created .env; fill in TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID and GITHUB_TOKEN"
-fi
-
-if [ ! -f repos.txt ]; then
-    cp repos.txt.example repos.txt
-    chmod 600 repos.txt
-    echo "Created repos.txt"
-fi
 
 echo "Setup complete. Start with: python3 bot.py"

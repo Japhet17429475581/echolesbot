@@ -1,22 +1,14 @@
-"""Parsing and persistence for repos.txt."""
+"""Validation and parsing for manually submitted GitHub repository URLs."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
-from pathlib import Path
 import re
-import tempfile
 from urllib.parse import urlsplit
 
 
-MAX_REPOS_FILE_BYTES = 256 * 1024
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _ALLOWED_HOSTS = {"github.com", "www.github.com"}
-
-
-class RepoListReadError(ValueError):
-    """Raised when repos.txt cannot be read or decoded safely."""
 
 
 @dataclass(frozen=True)
@@ -115,49 +107,3 @@ def parse_repo_lines(text: str) -> RepoListResult:
         repos.append(repo)
 
     return RepoListResult(repos=tuple(repos), errors=tuple(errors))
-
-
-def load_repo_list(path: str | os.PathLike[str]) -> RepoListResult:
-    repo_file = Path(path)
-    try:
-        data = repo_file.read_bytes()
-    except OSError:
-        raise RepoListReadError("не удалось прочитать файл списка") from None
-
-    if len(data) > MAX_REPOS_FILE_BYTES:
-        raise RepoListReadError("файл списка слишком большой (максимум 256 КБ)")
-
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise RepoListReadError("файл списка должен быть в кодировке UTF-8") from None
-
-    return parse_repo_lines(text)
-
-
-def save_repo_list(path: str | os.PathLike[str], repos: list[GitHubRepo] | tuple[GitHubRepo, ...]) -> None:
-    """Atomically save normalized URLs with owner-only permissions where supported."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    payload = "\n".join(repo.url for repo in repos)
-    if payload:
-        payload += "\n"
-
-    fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
-    temp_path = Path(temp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.chmod(temp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(temp_path, target)
-    except Exception:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
