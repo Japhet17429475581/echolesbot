@@ -92,6 +92,7 @@ export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
 ```text
 bot.py                      # точка входа и long polling
 main.py                     # совместимый алиас для bot.py
+entrypoint.py               # права на /app/data и сброс root для Docker/Bothost
 core/
   config.py                 # переменные окружения и Config
   repo_list.py              # разбор и валидация ссылок GitHub
@@ -271,6 +272,12 @@ docker compose logs -f
 ```
 
 На Bothost после обновления репозитория включи «Использовать собственный Dockerfile» и запусти новый деплой. Если видишь `ModuleNotFoundError: No module named 'core.repo_list'`, проверь, что деплоится ветка `main` с файлами `core/__init__.py` и `core/repo_list.py`, и что используется именно свежий образ из нового деплоя.
+
+## PermissionError при записи в `/app/data`
+
+Bothost подменяет `/app/data` постоянным томом при запуске, поэтому права, выставленные в `Dockerfile`, могут не примениться. В этом проекте `entrypoint.py` при старте контейнера от root создаёт `/app/data/results` и `/app/data/state`, назначает их владельцем пользователя `githawk` (UID `10001`), выставляет режим `700` и только после этого сбрасывает root-права и запускает `bot.py`.
+
+Если в логах есть `Could not persist Telegram offset (PermissionError)` или `Repository scan failed ... (PermissionError)`, нужен новый деплой с пересборкой образа из свежего `main`. Одного рестарта контейнера недостаточно.
 
 ## Проверка
 

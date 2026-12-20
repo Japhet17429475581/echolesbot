@@ -34,8 +34,8 @@ COPY --chown=githawk:githawk . .
 RUN mkdir -p /app/data/results /app/data/state \
     && chmod 0777 /app/data /app/data/results /app/data/state
 
-USER githawk
 ENV HOME="/home/githawk" \
     XDG_CACHE_HOME="/home/githawk/.cache"
 
+ENTRYPOINT ["python", "/usr/src/app/entrypoint.py"]
 CMD ["python", "/usr/src/app/bot.py"]
