@@ -9,10 +9,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal
 
 from core.repo_list import GitHubRepo
+from core.storage import write_json_atomic
 from utils.secrets import mask_secret
 
 
@@ -32,6 +32,9 @@ _CHILD_ENV_ALLOWLIST = (
     "TMP",
     "LANG",
     "LC_ALL",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "HTTP_PROXY",
@@ -46,11 +49,14 @@ _CHILD_ENV_ALLOWLIST = (
     "PATHEXT",
 )
 
+ScanStatus = Literal["ok", "timeout", "error"]
+ScanRunner = Callable[..., subprocess.CompletedProcess[str]]
+
 
 @dataclass(frozen=True)
 class RepoScanResult:
     repository: GitHubRepo
-    status: str
+    status: ScanStatus
     findings: tuple[dict[str, Any], ...]
     result_path: Path
     error: str | None = None
@@ -157,19 +163,18 @@ def parse_verified_findings(stdout: str) -> list[dict[str, Any]]:
         if not isinstance(item, dict) or item.get("Verified") is not True:
             continue
 
-        detector_name = _first_text(
-            item.get("DetectorName"),
-            str(item["DetectorType"]) if "DetectorType" in item else None,
-        )
-        detector = _clean_text(detector_name, 100, fallback="Unknown")
+        detector_source = item.get("DetectorName")
+        if not isinstance(detector_source, str) or not detector_source.strip():
+            detector_source = item.get("DetectorType")
+        detector = _clean_text(detector_source, 100, fallback="Unknown")
         if detector.casefold() == "lob":
             continue
 
         file_path, commit, line_number = _extract_location(item)
         raw_value = item.get("Raw")
-        if raw_value is None:
+        if not isinstance(raw_value, str) or not raw_value.strip():
             raw_value = item.get("RawV2")
-        if raw_value is None:
+        if not isinstance(raw_value, str) or not raw_value.strip():
             raw_value = item.get("Secret")
         masked_secret = mask_secret(raw_value)
 
@@ -200,47 +205,26 @@ def result_path_for(output_dir: str | os.PathLike[str], repo: GitHubRepo) -> Pat
     return Path(output_dir) / f"{safe_name}.json"
 
 
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    temp_path = Path(temp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        try:
-            os.chmod(temp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(temp_path, path)
-    except Exception:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
 def scan_repository(
     repo: GitHubRepo,
     output_dir: str | os.PathLike[str],
     github_token: str,
     timeout: int = 1800,
     trufflehog_bin: str = "trufflehog",
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: ScanRunner | None = None,
 ) -> RepoScanResult:
     """Run TruffleHog for one repository, persist a sanitized report, and return it."""
     result_path = result_path_for(output_dir, repo)
-    command: Sequence[str] = build_trufflehog_command(repo.url, trufflehog_bin)
-    status = "ok"
+    result_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    command = build_trufflehog_command(repo.url, trufflehog_bin)
+    run = runner or subprocess.run
+    status: ScanStatus = "ok"
     error: str | None = None
     findings: list[dict[str, Any]] = []
 
     try:
-        completed = runner(
-            list(command),
+        completed = run(
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -278,7 +262,7 @@ def scan_repository(
         "error": error,
         "findings": findings,
     }
-    _write_json_atomic(result_path, payload)
+    write_json_atomic(result_path, payload)
 
     return RepoScanResult(
         repository=repo,

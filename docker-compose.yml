@@ -2,6 +2,8 @@ services:
   bot:
     build:
       context: .
+      args:
+        TRUFFLEHOG_IMAGE: ${TRUFFLEHOG_IMAGE:-trufflesecurity/trufflehog:3.100.2}
     image: echolesbot:local
     container_name: echolesbot
     restart: unless-stopped

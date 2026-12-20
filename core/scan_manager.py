@@ -1,0 +1,141 @@
+"""Background scan orchestration and thread-safe progress reporting."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+import logging
+import threading
+import time
+from typing import Any
+
+from core.config import Config
+from core.repo_list import GitHubRepo
+from core.repo_scanner import RepoScanResult, scan_repository
+from core.telegram_api import TelegramTransport
+from core.ui import format_repo_alert, format_scan_summary, scan_finished_keyboard
+
+
+LOGGER = logging.getLogger(__name__)
+ScanRepository = Callable[..., RepoScanResult]
+
+
+@dataclass(frozen=True)
+class ScanProgress:
+    running: bool = False
+    total: int = 0
+    completed: int = 0
+    findings: int = 0
+    errors: int = 0
+    current_repo: str = ""
+    started_at: float | None = None
+
+
+class ScanManager:
+    def __init__(
+        self,
+        config: Config,
+        telegram: TelegramTransport,
+        scanner: ScanRepository | None = None,
+    ) -> None:
+        self._config = config
+        self._telegram = telegram
+        self._scanner = scanner if scanner is not None else scan_repository
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._progress = ScanProgress()
+
+    def start(self, repos: Sequence[GitHubRepo], chat_id: str) -> bool:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            self._progress = ScanProgress(
+                running=True,
+                total=len(repos),
+                started_at=time.monotonic(),
+            )
+            self._thread = threading.Thread(
+                target=self._run,
+                args=(tuple(repos), chat_id),
+                name="githawk-scanner",
+                daemon=True,
+            )
+            self._thread.start()
+            return True
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout: float | None = None) -> None:
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    def progress(self) -> ScanProgress:
+        with self._lock:
+            return self._progress
+
+    def _update_progress(self, **changes: Any) -> None:
+        with self._lock:
+            self._progress = replace(self._progress, **changes)
+
+    def _run(self, repos: tuple[GitHubRepo, ...], chat_id: str) -> None:
+        started = time.monotonic()
+        errors: list[str] = []
+        completed = 0
+        findings_count = 0
+
+        try:
+            for index, repo in enumerate(repos, start=1):
+                self._update_progress(current_repo=repo.full_name)
+                LOGGER.info("Scanning %s (%d/%d)", repo.full_name, index, len(repos))
+                try:
+                    result: RepoScanResult = self._scanner(
+                        repo=repo,
+                        output_dir=self._config.results_dir,
+                        github_token=self._config.github_token,
+                        timeout=self._config.scan_timeout,
+                        trufflehog_bin=self._config.trufflehog_bin,
+                    )
+                except Exception as exc:
+                    LOGGER.error("Repository scan failed for %s (%s)", repo.full_name, type(exc).__name__)
+                    errors.append(f"{repo.full_name}: внутренняя ошибка сканирования")
+                    completed += 1
+                    self._update_progress(completed=completed, errors=len(errors))
+                    continue
+
+                findings_count += len(result.findings)
+                completed += 1
+                if result.status != "ok":
+                    errors.append(f"{repo.full_name}: {result.error or result.status}")
+
+                self._update_progress(
+                    completed=completed,
+                    findings=findings_count,
+                    errors=len(errors),
+                )
+
+                if result.findings:
+                    self._telegram.send_message(chat_id, format_repo_alert(repo, result.findings))
+        except Exception as exc:
+            LOGGER.error("Scan worker failed unexpectedly (%s)", type(exc).__name__)
+            errors.append("сканер: непредвиденная ошибка")
+        finally:
+            elapsed = time.monotonic() - started
+            self._update_progress(
+                running=False,
+                completed=completed,
+                findings=findings_count,
+                errors=len(errors),
+                current_repo="",
+            )
+            summary = format_scan_summary(
+                total=len(repos),
+                completed=completed,
+                findings=findings_count,
+                errors=errors,
+                elapsed=elapsed,
+            )
+            self._telegram.send_message(chat_id, summary, reply_markup=scan_finished_keyboard())

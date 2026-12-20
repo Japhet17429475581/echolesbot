@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG TRUFFLEHOG_IMAGE=trufflesecurity/trufflehog:latest
+ARG TRUFFLEHOG_IMAGE=trufflesecurity/trufflehog:3.100.2
 FROM ${TRUFFLEHOG_IMAGE} AS trufflehog
 
 FROM python:3.12-slim
@@ -32,8 +32,10 @@ RUN python -m venv /opt/venv \
 
 COPY --chown=githawk:githawk . .
 RUN mkdir -p /app/data/results /app/data/state \
-    && chmod -R 0777 /app/data
+    && chmod 0777 /app/data /app/data/results /app/data/state
 
 USER githawk
+ENV HOME="/home/githawk" \
+    XDG_CACHE_HOME="/home/githawk/.cache"
 
 CMD ["python", "/usr/src/app/bot.py"]

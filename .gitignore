@@ -1,20 +1,12 @@
-# Fork runtime data
+# Runtime data
 results/
 state/
 
-# Cache (runtime generated — keep folder, ignore contents)
-cache/*.json
+# Python
 __pycache__/
-*.pyc
-*.pyo
-*.log
-
-# Cloned repos (downloaded at runtime)
-repos/
-
-# Large binary & archives
-bin/
-*.tar.gz
-
-# Virtual env
+*.py[cod]
+.venv/
 venv/
+
+# Logs
+*.log

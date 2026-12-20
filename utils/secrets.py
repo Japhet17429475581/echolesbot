@@ -1,4 +1,4 @@
-"""Secret masking helpers shared by scanners and alert formatters."""
+"""Secret masking helpers shared by the repository scanner and alert formatters."""
 
 
 def mask_secret(raw: object) -> str:

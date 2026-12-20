@@ -1,6 +1,5 @@
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
@@ -73,7 +72,11 @@ class TruffleHogOutputTests(unittest.TestCase):
                 ),
                 _json_line(
                     {
-                        "SourceMetadata": {"Data": {"Git": {"commit": "a" * 40, "file": "config/prod.env", "line": 12}}},
+                        "SourceMetadata": {
+                            "Data": {
+                                "Git": {"commit": "a" * 40, "file": "config/prod.env", "line": 12}
+                            }
+                        },
                         "DetectorName": "AWS",
                         "Verified": True,
                         "Raw": RAW_SECRET,

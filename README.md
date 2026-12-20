@@ -18,6 +18,7 @@
 - Если задан `GITHUB_TOKEN`, он передаётся TruffleHog через переменную окружения, а не через аргументы командной строки. Без токена публичные репозитории сканируются без авторизации. Telegram-токены и остальные переменные хоста в дочерний процесс не передаются.
 - Результаты сохраняются по одному JSON-файлу на репозиторий в `results/`. Сырой ключ удаляется сразу после вычисления маски и не попадает в JSON, логи или Telegram.
 - Telegram-алерты содержат только тип детектора, файл со строкой, коммит и маску ключа: первые 8 символов для ключей длиннее 8 символов, иначе `[redacted]`.
+- Неиспользуемые upstream-сканеры и Discord-уведомления удалены; активная логика разделена на небольшие модули с явными обязанностями.
 
 ## Как отправить ссылки
 
@@ -73,8 +74,8 @@ export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
 - `SCAN_TIMEOUT_SECONDS` — таймаут одного репозитория, по умолчанию `1800`;
 - `TRUFFLEHOG_BIN` — путь или имя бинарника TruffleHog, по умолчанию `trufflehog`;
 - `DATA_DIR` — базовый каталог для `results/` и `state/`; на Bothost платформа сама задаёт `/app/data`;
-- `RESULTS_DIR` — каталог JSON-результатов, по умолчанию `results` относительно каталога проекта;
-- `STATE_DIR` — каталог состояния Telegram long polling, по умолчанию `state`.
+- `RESULTS_DIR` — каталог JSON-результатов, по умолчанию `$DATA_DIR/results`, а без `DATA_DIR` — `results` относительно каталога проекта;
+- `STATE_DIR` — каталог состояния Telegram long polling, по умолчанию `$DATA_DIR/state`, а без `DATA_DIR` — `state`.
 
 Бот не загружает `.env`, `config/secrets.env` и другие файлы. Значения читаются непосредственно из окружения процесса через `os.environ`.
 
@@ -85,6 +86,25 @@ export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
 - TruffleHog v3 в `PATH`;
 - исходящий HTTPS с VPS к GitHub, Telegram API и сервисам, которые TruffleHog использует для проверки ключей;
 - системное время, синхронизированное через NTP.
+
+## Структура проекта
+
+```text
+bot.py                      # точка входа и long polling
+main.py                     # совместимый алиас для bot.py
+core/
+  config.py                 # переменные окружения и Config
+  repo_list.py              # разбор и валидация ссылок GitHub
+  repo_scanner.py           # запуск TruffleHog и очистка результатов
+  scan_manager.py           # фоновый скан, прогресс и сводки
+  bot_app.py                # команды, callback-кнопки и сценарии чата
+  ui.py                     # тексты, клавиатуры и безопасное форматирование
+  telegram_api.py           # минимальный клиент Telegram Bot API
+  storage.py                # атомарная запись JSON и offset polling
+utils/
+  secrets.py                # маскировка ключей
+tests/                      # unit-тесты без реальных Telegram и TruffleHog
+```
 
 ## Быстрый старт
 
@@ -135,6 +155,8 @@ python bot.py
 ## Запуск в Docker
 
 `Dockerfile` собирает образ Python 3.12 с Git и готовым TruffleHog внутри контейнера. Это самый простой способ, если бот уже работает в Docker или на хостинге с перезапуском контейнера.
+
+Версия TruffleHog закреплена (`3.100.2`) для воспроизводимости сборки. Обновить её можно через `TRUFFLEHOG_IMAGE=trufflesecurity/trufflehog:<версия> docker compose build --no-cache` или `docker build --build-arg TRUFFLEHOG_IMAGE=trufflesecurity/trufflehog:<версия> .`.
 
 ```bash
 export TELEGRAM_BOT_TOKEN='123456789:токен_от_BotFather'
