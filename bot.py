@@ -202,6 +202,83 @@ def format_scan_summary(
     return "\n".join(lines)
 
 
+def main_menu_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "📝 Ввести ссылки", "callback_data": "enter_links"}],
+            [
+                {"text": "📊 Статус", "callback_data": "status"},
+                {"text": "🔁 Повторить", "callback_data": "rerun"},
+            ],
+            [{"text": "❓ Помощь", "callback_data": "help"}],
+        ]
+    }
+
+
+def input_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "✖️ Отмена", "callback_data": "menu"}],
+        ]
+    }
+
+
+def back_to_menu_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "🏠 Меню", "callback_data": "menu"}],
+        ]
+    }
+
+
+def scan_started_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📊 Статус", "callback_data": "status"},
+                {"text": "❓ Помощь", "callback_data": "help"},
+            ],
+        ]
+    }
+
+
+def scan_finished_keyboard() -> dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔁 Повторить", "callback_data": "rerun"},
+                {"text": "📝 Новый список", "callback_data": "enter_links"},
+            ],
+            [
+                {"text": "📊 Статус", "callback_data": "status"},
+                {"text": "🏠 Меню", "callback_data": "menu"},
+            ],
+        ]
+    }
+
+
+def status_keyboard(running: bool) -> dict[str, Any]:
+    if running:
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "🔄 Обновить", "callback_data": "status"},
+                    {"text": "🏠 Меню", "callback_data": "menu"},
+                ],
+            ]
+        }
+    return {
+        "inline_keyboard": [
+            [{"text": "📝 Ввести ссылки", "callback_data": "enter_links"}],
+            [
+                {"text": "🔄 Обновить", "callback_data": "status"},
+                {"text": "🔁 Повторить", "callback_data": "rerun"},
+            ],
+            [{"text": "🏠 Меню", "callback_data": "menu"}],
+        ]
+    }
+
+
 class TelegramClient:
     """Minimal Bot API client. Exceptions are logged without request URLs or tokens."""
 
@@ -223,6 +300,11 @@ class TelegramClient:
 
         if response.status_code != 200 or not isinstance(payload, dict) or payload.get("ok") is not True:
             error_code = payload.get("error_code") if isinstance(payload, dict) else None
+            description = payload.get("description") if isinstance(payload, dict) else None
+            if error_code == 400 and isinstance(description, str) and description.startswith(
+                "Bad Request: message is not modified"
+            ):
+                return True
             logging.warning(
                 "Telegram API %s failed (HTTP %s, error_code=%s)",
                 method,
@@ -235,30 +317,72 @@ class TelegramClient:
     def get_updates(self, offset: int | None) -> list[dict[str, Any]] | None:
         data: dict[str, Any] = {
             "timeout": POLL_TIMEOUT_SECONDS,
-            "allowed_updates": json.dumps(["message"]),
+            "allowed_updates": json.dumps(["message", "callback_query"]),
         }
         if offset is not None:
             data["offset"] = offset
         result = self._post("getUpdates", data, timeout=POLL_TIMEOUT_SECONDS + 15)
         return result if isinstance(result, list) else None
 
-    def send_message(self, chat_id: str | int, text: str) -> bool:
-        for chunk in split_message(text):
+    def _post_with_retries(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        timeout: int,
+        attempts: int = 3,
+    ) -> bool:
+        for attempt in range(attempts):
+            if self._post(method, payload, timeout=timeout) is not None:
+                return True
+            if attempt < attempts - 1:
+                time.sleep(attempt + 1)
+        return False
+
+    def send_message(
+        self,
+        chat_id: str | int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
+        chunks = split_message(text)
+        for index, chunk in enumerate(chunks):
             payload = {
                 "chat_id": chat_id,
                 "text": chunk,
                 "disable_web_page_preview": "true",
             }
-            delivered = False
-            for attempt in range(3):
-                if self._post("sendMessage", payload, timeout=20) is not None:
-                    delivered = True
-                    break
-                if attempt < 2:
-                    time.sleep(attempt + 1)
-            if not delivered:
+            if reply_markup is not None and index == len(chunks) - 1:
+                payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+            if not self._post_with_retries("sendMessage", payload, timeout=20):
                 return False
         return True
+
+    def edit_message_text(
+        self,
+        chat_id: str | int,
+        message_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> bool:
+        if len(text) > TELEGRAM_MESSAGE_LIMIT:
+            return self.send_message(chat_id, text, reply_markup=reply_markup)
+
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "disable_web_page_preview": "true",
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = json.dumps(reply_markup, ensure_ascii=False)
+        return self._post_with_retries("editMessageText", payload, timeout=20)
+
+    def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> bool:
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:200]
+        return self._post_with_retries("answerCallbackQuery", payload, timeout=10, attempts=2)
+
 
 class ScanManager:
     def __init__(self, config: Config, telegram: TelegramClient) -> None:
@@ -345,7 +469,7 @@ class ScanManager:
                 errors=errors,
                 elapsed=elapsed,
             )
-            self._telegram.send_message(chat_id, summary)
+            self._telegram.send_message(chat_id, summary, reply_markup=scan_finished_keyboard())
 
 
 def _offset_file(state_dir: Path) -> Path:
@@ -391,63 +515,196 @@ class BotApp:
         self._config = config
         self._telegram = telegram
         self._manager = manager
+        self._last_repos: dict[str, tuple[GitHubRepo, ...]] = {}
+
+    def _menu_text(self) -> str:
+        return (
+            "🦅 GitHawk\n"
+            "Проверка GitHub-репозиториев через TruffleHog.\n\n"
+            "Выбери действие ниже или просто пришли ссылки одним сообщением — "
+            "по одной ссылке на строку."
+        )
 
     def _help_text(self) -> str:
         return (
-            "GitHawk: проверка GitHub-репозиториев через TruffleHog.\n\n"
-            "Как запустить скан:\n"
-            "Отправь ссылки одним сообщением, по одной ссылке на строку. "
-            "Или отправь /scan и затем пришли список следующим сообщением.\n\n"
-            "Команды:\n"
-            "/scan — принять список ссылок\n"
-            "/status — показать текущий прогресс\n"
-            "/help — эта справка\n\n"
-            "Формат ссылки: https://github.com/owner/repository\n"
-            "В алертах показывается только первые 8 символов ключа."
+            "❓ Как пользоваться GitHawk\n\n"
+            "1. Нажми «📝 Ввести ссылки».\n"
+            "2. Пришли ссылки одним сообщением: одна ссылка на строку.\n"
+            "3. Бот проверит репозитории и пришлёт только verified-находки.\n\n"
+            "Пример:\n"
+            "https://github.com/owner/repository\n\n"
+            "Также работают команды /scan, /status и /cancel.\n"
+            "В алертах показываются только первые 8 символов ключа."
         )
 
-    def _send_progress(self, chat_id: str) -> None:
+    def _progress_text(self, chat_id: str) -> str:
         progress = self._manager.progress()
         if not progress.running:
-            self._telegram.send_message(chat_id, "Сканирование сейчас не выполняется.")
-            return
+            text = "📊 Сканирование сейчас не выполняется."
+            last_repos = self._last_repos.get(chat_id)
+            if last_repos:
+                text += f"\nПоследний список: {len(last_repos)} реп."
+            return text
         elapsed = 0.0
         if progress.started_at is not None:
             elapsed = time.monotonic() - progress.started_at
+        return (
+            "⏳ Сканирование выполняется.\n"
+            f"Прогресс: {progress.completed}/{progress.total}\n"
+            f"Текущий репозиторий: {_safe_field(progress.current_repo, 200)}\n"
+            f"Verified-находок: {progress.findings}\n"
+            f"Ошибок: {progress.errors}\n"
+            f"Прошло: {elapsed:.1f} с"
+        )
+
+    def _edit_or_send(
+        self,
+        chat_id: str,
+        message_id: int | None,
+        text: str,
+        reply_markup: dict[str, Any],
+    ) -> None:
+        if message_id is not None and self._telegram.edit_message_text(
+            chat_id, message_id, text, reply_markup=reply_markup
+        ):
+            return
+        self._telegram.send_message(chat_id, text, reply_markup=reply_markup)
+
+    def _send_progress(self, chat_id: str) -> None:
+        progress = self._manager.progress()
         self._telegram.send_message(
             chat_id,
+            self._progress_text(chat_id),
+            reply_markup=status_keyboard(progress.running),
+        )
+
+    def _prompt_for_links(self, chat_id: str, message_id: int | None = None) -> None:
+        self._edit_or_send(
+            chat_id,
+            message_id,
             (
-                "Сканирование выполняется.\n"
-                f"Прогресс: {progress.completed}/{progress.total}\n"
-                f"Текущий репозиторий: {_safe_field(progress.current_repo, 200)}\n"
-                f"Verified-находок: {progress.findings}\n"
-                f"Ошибок: {progress.errors}\n"
-                f"Прошло: {elapsed:.1f} с"
+                "📝 Пришли ссылки одним сообщением, по одной ссылке на строку.\n\n"
+                "Например:\n"
+                "https://github.com/owner/repository"
             ),
+            input_keyboard(),
         )
 
     def _start_manual_scan(self, chat_id: str, text: str) -> None:
         parsed = parse_repo_lines(text)
         errors_text = format_parse_errors(parsed.errors)
-        if errors_text:
-            self._telegram.send_message(chat_id, errors_text)
-
         if not parsed.repos:
+            parts = ["Не нашёл валидных ссылок GitHub. Пришли по одной HTTPS-ссылке на строку."]
+            if errors_text:
+                parts.extend(["", errors_text])
             self._telegram.send_message(
                 chat_id,
-                "Не нашёл валидных ссылок GitHub. Пришли по одной HTTPS-ссылке на строку.",
+                "\n".join(parts),
+                reply_markup=input_keyboard(),
             )
             return
 
+        if errors_text:
+            self._telegram.send_message(chat_id, errors_text)
+
         if self._manager.start(list(parsed.repos), chat_id):
+            self._last_repos[chat_id] = tuple(parsed.repos)
             self._telegram.send_message(
                 chat_id,
-                f"Принял ссылок: {len(parsed.repos)}. Запускаю скан. Прогресс: /status",
+                f"✅ Принял ссылок: {len(parsed.repos)}. Скан запущен.",
+                reply_markup=scan_started_keyboard(),
             )
         else:
-            self._telegram.send_message(chat_id, "Скан уже выполняется. Новый список не запущен.")
+            self._telegram.send_message(
+                chat_id,
+                "⏳ Скан уже выполняется. Новый список не запущен.",
+                reply_markup=status_keyboard(True),
+            )
+
+    def _handle_callback_query(self, callback: dict[str, Any]) -> None:
+        callback_id = callback.get("id")
+        message = callback.get("message")
+        if not isinstance(callback_id, str) or not isinstance(message, dict):
+            return
+
+        chat = message.get("chat")
+        if not isinstance(chat, dict):
+            return
+        chat_id_value = chat.get("id")
+        if not isinstance(chat_id_value, int) or isinstance(chat_id_value, bool):
+            return
+        chat_id = str(chat_id_value)
+        if chat_id not in self._config.allowed_chat_ids:
+            return
+
+        message_id_value = message.get("message_id")
+        message_id = (
+            message_id_value
+            if isinstance(message_id_value, int) and not isinstance(message_id_value, bool)
+            else None
+        )
+        data = callback.get("data")
+        if not isinstance(data, str):
+            self._telegram.answer_callback_query(callback_id, "Неизвестное действие")
+            return
+
+        if data == "enter_links":
+            self._telegram.answer_callback_query(callback_id, "Жду список ссылок")
+            self._prompt_for_links(chat_id, message_id)
+            return
+
+        if data == "status":
+            progress = self._manager.progress()
+            self._telegram.answer_callback_query(callback_id, "Статус обновлён")
+            self._edit_or_send(
+                chat_id,
+                message_id,
+                self._progress_text(chat_id),
+                status_keyboard(progress.running),
+            )
+            return
+
+        if data == "help":
+            self._telegram.answer_callback_query(callback_id)
+            self._edit_or_send(chat_id, message_id, self._help_text(), back_to_menu_keyboard())
+            return
+
+        if data == "menu":
+            self._telegram.answer_callback_query(callback_id)
+            self._edit_or_send(chat_id, message_id, self._menu_text(), main_menu_keyboard())
+            return
+
+        if data == "rerun":
+            last_repos = self._last_repos.get(chat_id)
+            if not last_repos:
+                self._telegram.answer_callback_query(callback_id, "Сначала пришли список ссылок")
+                return
+            if self._manager.start(list(last_repos), chat_id):
+                self._telegram.answer_callback_query(callback_id, "Повторяю скан")
+                self._edit_or_send(
+                    chat_id,
+                    message_id,
+                    f"🔁 Повторно запускаю скан: {len(last_repos)} реп.",
+                    scan_started_keyboard(),
+                )
+            else:
+                self._telegram.answer_callback_query(callback_id, "Скан уже выполняется")
+                self._edit_or_send(
+                    chat_id,
+                    message_id,
+                    self._progress_text(chat_id),
+                    status_keyboard(True),
+                )
+            return
+
+        self._telegram.answer_callback_query(callback_id, "Неизвестное действие")
 
     def handle_update(self, update: dict[str, Any]) -> None:
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            self._handle_callback_query(callback)
+            return
+
         message = update.get("message")
         if not isinstance(message, dict):
             return
@@ -471,8 +728,14 @@ class BotApp:
         command_token = first_parts[0]
         command = command_token.split("@", 1)[0].lower()
 
-        if command in {"/start", "/help"}:
-            self._telegram.send_message(chat_id, self._help_text())
+        if command == "/start":
+            self._telegram.send_message(chat_id, self._menu_text(), reply_markup=main_menu_keyboard())
+            return
+        if command == "/help":
+            self._telegram.send_message(chat_id, self._help_text(), reply_markup=back_to_menu_keyboard())
+            return
+        if command == "/cancel":
+            self._telegram.send_message(chat_id, self._menu_text(), reply_markup=main_menu_keyboard())
             return
         if command == "/status":
             self._send_progress(chat_id)
@@ -483,11 +746,7 @@ class BotApp:
             if payload:
                 self._start_manual_scan(chat_id, payload)
             else:
-                self._telegram.send_message(
-                    chat_id,
-                    "Пришли ссылки одним сообщением, по одной на строку. "
-                    "Например:\nhttps://github.com/owner/repository",
-                )
+                self._prompt_for_links(chat_id)
             return
         if command.startswith("/"):
             self._telegram.send_message(chat_id, "Неизвестная команда. Используйте /help.")
