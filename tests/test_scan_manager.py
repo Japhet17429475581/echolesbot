@@ -99,7 +99,7 @@ class ScanManagerTests(unittest.TestCase):
             self.assertIn("acme/bad: trufflehog exited with code 1", summary["text"])
             self.assertEqual(
                 {button["callback_data"] for button in _buttons(summary["reply_markup"])},
-                {"rerun", "enter_links", "status", "menu"},
+                {"rerun", "enter_links", "status", "menu", "close_actions"},
             )
 
     def test_second_scan_is_rejected_while_first_is_running(self) -> None:

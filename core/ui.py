@@ -32,6 +32,7 @@ class CallbackAction(str, Enum):
     DISCOVERY_EDIT = "discovery_edit"
     DISCOVERY_CANCEL = "discovery_cancel"
     DISCOVERY_REPLAY_SEARCH = "discovery_replay_search"
+    CLOSE_ACTIONS = "close_actions"
     CANCEL_SCAN = "cancel_scan"
     STATUS = "status"
     RERUN = "rerun"
@@ -144,6 +145,7 @@ def scan_finished_keyboard(mode: ScanMode = ScanMode.VERIFIED) -> dict[str, Any]
         [
             [_button("🔁 Повторить", CallbackAction.RERUN), _button("📝 Новый список", new_list_action)],
             [_button("📊 Статус", CallbackAction.STATUS), _button("🏠 Меню", CallbackAction.MENU)],
+            [_button("✖️ Отмена", CallbackAction.CLOSE_ACTIONS)],
         ]
     )
 

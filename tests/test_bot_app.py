@@ -229,6 +229,30 @@ class BotAppTests(unittest.TestCase):
         self.assertEqual(telegram.callback_answers[-1], ("callback-cancel", "Останавливаю скан"))
         self.assertIn("Останавливаю скан", telegram.edits[-1]["text"])
 
+    def test_close_actions_keeps_summary_and_removes_replay_keyboard(self) -> None:
+        telegram = FakeTelegram()
+        app = BotApp(telegram, FakeManager())
+        summary = "Сканирование завершено.\nVerified-находок: 2"
+
+        app.handle_update(
+            {
+                "callback_query": {
+                    "id": "callback-close",
+                    "data": "close_actions",
+                    "message": {
+                        "message_id": 23,
+                        "chat": {"id": 42},
+                        "text": summary,
+                    },
+                }
+            }
+        )
+
+        self.assertEqual(telegram.callback_answers[-1], ("callback-close", "Действия закрыты"))
+        edited = telegram.edits[-1]
+        self.assertEqual(edited["text"], summary)
+        self.assertEqual(edited["reply_markup"], {"inline_keyboard": []})
+
     def test_cancel_button_reports_when_scan_is_not_running(self) -> None:
         telegram = FakeTelegram()
         manager = FakeManager()

@@ -213,6 +213,26 @@ class BotApp:
         self._telegram.answer_callback_query(callback_id)
         self._edit_or_send(chat_id, message_id, menu_text(), main_menu_keyboard())
 
+    def _on_close_actions(
+        self,
+        callback_id: str,
+        chat_id: str,
+        message_id: int | None,
+        message_text: object,
+    ) -> None:
+        self._pending_modes.pop(chat_id, None)
+        self._discovery.clear(chat_id)
+        self._telegram.answer_callback_query(callback_id, "Действия закрыты")
+        if message_id is not None and isinstance(message_text, str) and message_text.strip():
+            if self._telegram.edit_message_text(
+                chat_id,
+                message_id,
+                message_text,
+                reply_markup={"inline_keyboard": []},
+            ):
+                return
+        self._telegram.send_message(chat_id, menu_text(), reply_markup=main_menu_keyboard())
+
     def _on_rerun(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
         last_scan = self._last_scan_for(chat_id)
         if last_scan is None:
@@ -257,6 +277,9 @@ class BotApp:
             else None
         )
         data = callback.get("data")
+        if data == CallbackAction.CLOSE_ACTIONS.value:
+            self._on_close_actions(callback_id, chat_id, message_id, message.get("text"))
+            return
         if isinstance(data, str) and self._discovery.handle_callback(
             data, callback_id, chat_id, message_id
         ):

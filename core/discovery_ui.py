@@ -202,8 +202,9 @@ def discovery_finished_keyboard() -> dict[str, Any]:
                 _button("🔁 Повторить скан", CallbackAction.RERUN),
             ],
             [
-                _button("🔎 Новый автопоиск", CallbackAction.DISCOVERY_START),
                 _button("🏠 Меню", CallbackAction.MENU),
+                _button("🔎 Новый автопоиск", CallbackAction.DISCOVERY_START),
             ],
+            [_button("✖️ Отмена", CallbackAction.CLOSE_ACTIONS)],
         ]
     )

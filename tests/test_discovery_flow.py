@@ -139,7 +139,7 @@ class DiscoveryFlowTests(unittest.TestCase):
         }
         self.assertEqual(
             finished_callbacks,
-            {"discovery_replay_search", "rerun", "discovery_start", "menu"},
+            {"discovery_replay_search", "rerun", "discovery_start", "menu", "close_actions"},
         )
 
         app.handle_update(_callback("rerun", message_id=102))
