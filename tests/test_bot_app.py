@@ -58,7 +58,13 @@ class FakeManager:
         self.cancel_result = True
         self.cancel_calls = 0
 
-    def start(self, repos, chat_id: str, mode: ScanMode = ScanMode.VERIFIED) -> bool:
+    def start(
+        self,
+        repos,
+        chat_id: str,
+        mode: ScanMode = ScanMode.VERIFIED,
+        completion_keyboard=None,
+    ) -> bool:
         if not self.start_result:
             return False
         self.started.append((list(repos), chat_id, mode))
@@ -84,7 +90,15 @@ class BotAppTests(unittest.TestCase):
         buttons = _buttons(message["reply_markup"])
         self.assertEqual(
             {button["callback_data"] for button in buttons},
-            {"enter_links", "enter_links_unverified", "status", "rerun", "help"},
+            {
+                "discovery_start",
+                "enter_links",
+                "enter_links_unverified",
+                "status",
+                "rerun",
+                "discovery_replay_search",
+                "help",
+            },
         )
         self.assertTrue(any("Ввести ссылки (verified)" in button["text"] for button in buttons))
         self.assertTrue(any("без проверки" in button["text"] for button in buttons))
@@ -307,7 +321,7 @@ class BotAppTests(unittest.TestCase):
 
         edited = telegram.edits[-1]
         self.assertIn("🦅 GitHawk", edited["text"])
-        self.assertEqual(len(_buttons(edited["reply_markup"])), 5)
+        self.assertEqual(len(_buttons(edited["reply_markup"])), 7)
 
     def test_scan_command_accepts_links_on_the_same_message(self) -> None:
         telegram = FakeTelegram()

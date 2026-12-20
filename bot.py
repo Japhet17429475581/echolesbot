@@ -9,6 +9,7 @@ import time
 
 from core.bot_app import BotApp
 from core.config import ConfigError, load_config
+from core.github_discovery import GitHubDiscoveryClient
 from core.scan_manager import ScanManager
 from core.storage import load_last_update_id, save_last_update_id
 from core.telegram_api import TelegramClient, TelegramPollingTransport
@@ -58,7 +59,7 @@ def main() -> int:
 
     telegram = TelegramClient(config.telegram_bot_token)
     manager = ScanManager(config, telegram)
-    app = BotApp(telegram, manager)
+    app = BotApp(telegram, manager, GitHubDiscoveryClient(config.github_token))
 
     LOGGER.info("GitHawk long-polling bot started")
     try:

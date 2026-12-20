@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import time
 from typing import Any
 
+from core.discovery_flow import DiscoveryFlow
+from core.github_discovery import DiscoveryClient, GitHubDiscoveryClient
 from core.repo_list import GitHubRepo, parse_repo_lines
 from core.repo_scanner import ScanMode
 from core.scan_manager import ScanManager
@@ -38,11 +40,22 @@ class RememberedScan:
 
 
 class BotApp:
-    def __init__(self, telegram: TelegramTransport, manager: ScanManager) -> None:
+    def __init__(
+        self,
+        telegram: TelegramTransport,
+        manager: ScanManager,
+        discovery_client: DiscoveryClient | None = None,
+    ) -> None:
         self._telegram = telegram
         self._manager = manager
         self._last_scans: OrderedDict[str, RememberedScan] = OrderedDict()
         self._pending_modes: OrderedDict[str, ScanMode] = OrderedDict()
+        self._discovery = DiscoveryFlow(
+            telegram,
+            manager,
+            discovery_client if discovery_client is not None else GitHubDiscoveryClient(),
+            self._remember_scan,
+        )
         self._callback_handlers: dict[str, CallbackHandler] = {
             CallbackAction.ENTER_LINKS.value: self._on_enter_links,
             CallbackAction.ENTER_LINKS_UNVERIFIED.value: self._on_enter_unverified,
@@ -196,6 +209,7 @@ class BotApp:
 
     def _on_menu(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
         self._pending_modes.pop(chat_id, None)
+        self._discovery.clear(chat_id)
         self._telegram.answer_callback_query(callback_id)
         self._edit_or_send(chat_id, message_id, menu_text(), main_menu_keyboard())
 
@@ -243,6 +257,10 @@ class BotApp:
             else None
         )
         data = callback.get("data")
+        if isinstance(data, str) and self._discovery.handle_callback(
+            data, callback_id, chat_id, message_id
+        ):
+            return
         handler = self._callback_handlers.get(data) if isinstance(data, str) else None
         if handler is None:
             self._telegram.answer_callback_query(callback_id, "Неизвестное действие")
@@ -276,6 +294,7 @@ class BotApp:
         command = first_parts[0].split("@", 1)[0].lower()
 
         if command == "/start":
+            self._discovery.clear(chat_id)
             self._telegram.send_message(chat_id, menu_text(), reply_markup=main_menu_keyboard())
             return
         if command == "/help":
@@ -283,12 +302,14 @@ class BotApp:
             return
         if command == "/cancel":
             self._pending_modes.pop(chat_id, None)
+            self._discovery.clear(chat_id)
             self._telegram.send_message(chat_id, menu_text(), reply_markup=main_menu_keyboard())
             return
         if command == "/status":
             self._send_progress(chat_id)
             return
         if command == "/scan":
+            self._discovery.clear(chat_id)
             inline_links = first_parts[1].split() if len(first_parts) > 1 else []
             payload = "\n".join([*inline_links, *lines[1:]]).strip()
             if payload:
@@ -300,4 +321,7 @@ class BotApp:
             self._telegram.send_message(chat_id, "Неизвестная команда. Используйте /help.")
             return
 
+        if self._discovery.handle_text(chat_id, raw_text):
+            return
+        self._discovery.clear(chat_id)
         self._start_manual_scan(chat_id, raw_text)

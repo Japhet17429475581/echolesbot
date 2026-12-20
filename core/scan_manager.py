@@ -53,6 +53,7 @@ class ScanManager:
         repos: Sequence[GitHubRepo],
         chat_id: str,
         mode: ScanMode = ScanMode.VERIFIED,
+        completion_keyboard: dict[str, Any] | None = None,
     ) -> bool:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
@@ -65,9 +66,12 @@ class ScanManager:
                 total=len(repos),
                 started_at=time.monotonic(),
             )
+            finish_keyboard = (
+                completion_keyboard if completion_keyboard is not None else scan_finished_keyboard(mode)
+            )
             self._thread = threading.Thread(
                 target=self._run,
-                args=(tuple(repos), chat_id, mode, cancel_event),
+                args=(tuple(repos), chat_id, mode, cancel_event, finish_keyboard),
                 name="githawk-scanner",
                 daemon=True,
             )
@@ -109,6 +113,7 @@ class ScanManager:
         chat_id: str,
         mode: ScanMode,
         cancel_event: threading.Event,
+        finish_keyboard: dict[str, Any],
     ) -> None:
         started = time.monotonic()
         errors: list[str] = []
@@ -182,4 +187,4 @@ class ScanManager:
                 mode=mode,
                 cancelled=cancelled,
             )
-            self._telegram.send_message(chat_id, summary, reply_markup=scan_finished_keyboard(mode))
+            self._telegram.send_message(chat_id, summary, reply_markup=finish_keyboard)

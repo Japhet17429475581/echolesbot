@@ -163,6 +163,26 @@ class ScanManagerTests(unittest.TestCase):
                 {button["callback_data"] for button in _buttons(telegram.messages[-1]["reply_markup"])},
             )
 
+    def test_custom_completion_keyboard_is_used(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = self._config(temp_dir)
+            telegram = FakeTelegram()
+            repo = GitHubRepo("acme", "done", "https://github.com/acme/done")
+
+            def empty_scanner(**kwargs):
+                return RepoScanResult(repo, "ok", (), config.results_dir / "done.json", None)
+
+            completion_keyboard = {
+                "inline_keyboard": [
+                    [{"text": "Replay", "callback_data": "discovery_replay_search"}]
+                ]
+            }
+            manager = ScanManager(config, telegram, scanner=empty_scanner)
+            manager.start([repo], "42", completion_keyboard=completion_keyboard)
+            manager.wait(timeout=2)
+
+            self.assertEqual(telegram.messages[-1]["reply_markup"], completion_keyboard)
+
     def test_cancel_stops_current_repo_and_skips_remaining(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config = self._config(temp_dir)

@@ -13,6 +13,25 @@ from core.repo_scanner import ScanMode
 class CallbackAction(str, Enum):
     ENTER_LINKS = "enter_links"
     ENTER_LINKS_UNVERIFIED = "enter_links_unverified"
+    DISCOVERY_START = "discovery_start"
+    DISCOVERY_MODE_VERIFIED = "discovery_mode_verified"
+    DISCOVERY_MODE_UNVERIFIED = "discovery_mode_unverified"
+    DISCOVERY_PRESET_SMALL = "discovery_preset_small"
+    DISCOVERY_PRESET_FRESH = "discovery_preset_fresh"
+    DISCOVERY_PRESET_ACTIVE = "discovery_preset_active"
+    DISCOVERY_PRESET_POPULAR = "discovery_preset_popular"
+    DISCOVERY_PRESET_CUSTOM = "discovery_preset_custom"
+    DISCOVERY_BACK_PRESETS = "discovery_back_presets"
+    DISCOVERY_LIMIT_5 = "discovery_limit_5"
+    DISCOVERY_LIMIT_10 = "discovery_limit_10"
+    DISCOVERY_LIMIT_25 = "discovery_limit_25"
+    DISCOVERY_LIMIT_50 = "discovery_limit_50"
+    DISCOVERY_LIMIT_CUSTOM = "discovery_limit_custom"
+    DISCOVERY_RUN = "discovery_run"
+    DISCOVERY_REFRESH = "discovery_refresh"
+    DISCOVERY_EDIT = "discovery_edit"
+    DISCOVERY_CANCEL = "discovery_cancel"
+    DISCOVERY_REPLAY_SEARCH = "discovery_replay_search"
     CANCEL_SCAN = "cancel_scan"
     STATUS = "status"
     RERUN = "rerun"
@@ -53,6 +72,10 @@ def help_text() -> str:
         "1. Нажми одну из кнопок ввода.\n"
         "2. Пришли ссылки одним сообщением: одна ссылка на строку.\n"
         "3. Во время скана доступна кнопка «⏹ Отменить скан».\n\n"
+        "🔎 Автопоиск репозиториев ищет публичные репозитории через GitHub Search API "
+        "по пресету или собственным фильтрам (язык, темы, звёзды, свежесть, лимит).\n"
+        "🔄 Повторить поиск запускает тот же поисковый запрос заново, "
+        "🔁 Повторить скан — сканирует последнюю выбранную выдачу или ручной список.\n\n"
         "Пример:\n"
         "https://github.com/owner/repository\n\n"
         "Также работают команды /scan, /status и /cancel.\n"
@@ -79,13 +102,17 @@ def input_prompt_text(mode: ScanMode = ScanMode.VERIFIED) -> str:
 def main_menu_keyboard() -> dict[str, Any]:
     return _keyboard(
         [
+            [_button("🔎 Автопоиск репозиториев", CallbackAction.DISCOVERY_START)],
             [_button("✅ Ввести ссылки (verified)", CallbackAction.ENTER_LINKS)],
             [_button("📋 Ввести ссылки (без проверки)", CallbackAction.ENTER_LINKS_UNVERIFIED)],
             [
                 _button("📊 Статус", CallbackAction.STATUS),
-                _button("🔁 Повторить", CallbackAction.RERUN),
+                _button("❓ Помощь", CallbackAction.HELP),
             ],
-            [_button("❓ Помощь", CallbackAction.HELP)],
+            [
+                _button("🔁 Повторить скан", CallbackAction.RERUN),
+                _button("🔄 Повторить поиск", CallbackAction.DISCOVERY_REPLAY_SEARCH),
+            ],
         ]
     )
 
