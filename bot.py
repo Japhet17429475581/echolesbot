@@ -8,7 +8,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import re
 import shutil
 import tempfile
 import threading
@@ -28,7 +27,6 @@ from core.repo_scanner import RepoScanResult, scan_repository
 BASE_DIR = Path(__file__).resolve().parent
 POLL_TIMEOUT_SECONDS = 25
 TELEGRAM_MESSAGE_LIMIT = 3900
-_CHAT_ID_RE = re.compile(r"^-?\d+$")
 
 
 class ConfigError(ValueError):
@@ -38,7 +36,6 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class Config:
     telegram_bot_token: str
-    allowed_chat_ids: frozenset[str]
     github_token: str
     results_dir: Path
     state_dir: Path
@@ -70,20 +67,8 @@ def load_config() -> Config:
     if not telegram_token:
         raise ConfigError("TELEGRAM_BOT_TOKEN не задан в окружении")
 
-    raw_chat_ids = (
-        os.getenv("TELEGRAM_CHAT_ID")
-        or os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
-        or ""
-    ).strip()
-    chat_ids = [item.strip() for item in raw_chat_ids.split(",") if item.strip()]
-    if not chat_ids:
-        raise ConfigError("TELEGRAM_CHAT_ID не задан в окружении")
-    if any(not _CHAT_ID_RE.fullmatch(chat_id) for chat_id in chat_ids):
-        raise ConfigError("TELEGRAM_CHAT_ID должен быть числовым ID чата")
-
+    # Optional: public repositories work without a token; private ones need it.
     github_token = (os.getenv("GITHUB_TOKEN") or "").strip()
-    if not github_token:
-        raise ConfigError("GITHUB_TOKEN не задан в окружении")
 
     raw_timeout = (os.getenv("SCAN_TIMEOUT_SECONDS") or "1800").strip()
     try:
@@ -99,7 +84,6 @@ def load_config() -> Config:
 
     return Config(
         telegram_bot_token=telegram_token,
-        allowed_chat_ids=frozenset(chat_ids),
         github_token=github_token,
         results_dir=_resolve_path("RESULTS_DIR", BASE_DIR / "results"),
         state_dir=_resolve_path("STATE_DIR", BASE_DIR / "state"),
@@ -634,8 +618,6 @@ class BotApp:
         if not isinstance(chat_id_value, int) or isinstance(chat_id_value, bool):
             return
         chat_id = str(chat_id_value)
-        if chat_id not in self._config.allowed_chat_ids:
-            return
 
         message_id_value = message.get("message_id")
         message_id = (
@@ -715,8 +697,6 @@ class BotApp:
         if not isinstance(chat_id_value, int) or isinstance(chat_id_value, bool):
             return
         chat_id = str(chat_id_value)
-        if chat_id not in self._config.allowed_chat_ids:
-            return
 
         text = message.get("text")
         if not isinstance(text, str) or not text.strip():

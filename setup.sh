@@ -16,19 +16,15 @@ if ! command -v git >/dev/null 2>&1; then
     exit 1
 fi
 
-missing=0
-for name in TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID GITHUB_TOKEN; do
-    if [ -z "${!name:-}" ]; then
-        echo "Environment variable is not set: $name" >&2
-        missing=1
-    fi
-done
-
-if [ "$missing" -ne 0 ]; then
-    echo "Export the required host environment variables and run setup again." >&2
+if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] && [ -z "${TELEGRAM_TOKEN:-}" ]; then
+    echo "Environment variable is not set: TELEGRAM_BOT_TOKEN" >&2
     exit 1
 fi
 
 python3 -m pip install -r requirements.txt
+
+if [ -z "${GITHUB_TOKEN:-}" ]; then
+    echo "GITHUB_TOKEN is not set: public repositories will be scanned without authentication."
+fi
 
 echo "Setup complete. Start with: python3 bot.py"

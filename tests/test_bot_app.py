@@ -67,7 +67,6 @@ class BotAppTests(unittest.TestCase):
         root = Path(temp_dir)
         return bot.Config(
             telegram_bot_token="unused",
-            allowed_chat_ids=frozenset({"42"}),
             github_token="unused",
             results_dir=root / "results",
             state_dir=root / "state",
@@ -262,7 +261,7 @@ class BotAppTests(unittest.TestCase):
             self.assertEqual(len(manager.started), 1)
             self.assertEqual(len(manager.started[0][0]), 2)
 
-    def test_unauthorized_chat_and_callback_are_ignored(self) -> None:
+    def test_any_chat_can_start_scan_and_use_callbacks(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             telegram = FakeTelegram()
             manager = FakeManager()
@@ -284,17 +283,32 @@ class BotAppTests(unittest.TestCase):
                 }
             )
 
-            self.assertEqual(telegram.messages, [])
-            self.assertEqual(telegram.edits, [])
-            self.assertEqual(telegram.callback_answers, [])
-            self.assertEqual(manager.started, [])
+            self.assertEqual(len(manager.started), 1)
+            self.assertEqual(manager.started[0][1], "99")
+            self.assertTrue(telegram.messages)
+            self.assertTrue(telegram.edits)
+            self.assertEqual(telegram.callback_answers[-1], ("callback-5", "Статус обновлён"))
 
 
 class ConfigTests(unittest.TestCase):
-    def test_config_is_read_from_host_environment(self) -> None:
+    def test_only_telegram_bot_token_is_required(self) -> None:
         env = {
             "TELEGRAM_BOT_TOKEN": "123:token",
-            "TELEGRAM_CHAT_ID": "42,43",
+        }
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "bot.shutil.which", return_value="/usr/bin/trufflehog"
+        ):
+            config = bot.load_config()
+
+        self.assertEqual(config.telegram_bot_token, "123:token")
+        self.assertEqual(config.github_token, "")
+        self.assertFalse(hasattr(config, "allowed_chat_ids"))
+        self.assertFalse(hasattr(config, "repos_file"))
+
+    def test_optional_environment_overrides_are_read(self) -> None:
+        env = {
+            "TELEGRAM_BOT_TOKEN": "123:token",
             "GITHUB_TOKEN": "github-token",
             "SCAN_TIMEOUT_SECONDS": "600",
             "TRUFFLEHOG_BIN": "custom-trufflehog",
@@ -309,24 +323,18 @@ class ConfigTests(unittest.TestCase):
 
         which.assert_called_once_with("custom-trufflehog")
         self.assertEqual(config.telegram_bot_token, "123:token")
-        self.assertEqual(config.allowed_chat_ids, frozenset({"42", "43"}))
         self.assertEqual(config.github_token, "github-token")
         self.assertEqual(config.scan_timeout, 600)
         self.assertEqual(config.results_dir, (bot.BASE_DIR / "host-results").resolve())
         self.assertEqual(config.state_dir, (bot.BASE_DIR / "host-state").resolve())
         self.assertFalse(hasattr(config, "repos_file"))
 
-    def test_missing_required_environment_variable_fails_clearly(self) -> None:
-        env = {
-            "TELEGRAM_BOT_TOKEN": "123:token",
-            "TELEGRAM_CHAT_ID": "42",
-        }
-
-        with mock.patch.dict(os.environ, env, clear=True):
+    def test_missing_telegram_bot_token_fails_clearly(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(bot.ConfigError) as raised:
                 bot.load_config()
 
-        self.assertIn("GITHUB_TOKEN", str(raised.exception))
+        self.assertIn("TELEGRAM_BOT_TOKEN", str(raised.exception))
 
 
 if __name__ == "__main__":

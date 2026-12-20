@@ -190,6 +190,25 @@ class TruffleHogCommandTests(unittest.TestCase):
         self.assertNotIn("UNRELATED_SECRET", captured["kwargs"]["env"])
         self.assertEqual(captured["kwargs"]["env"]["GIT_TERMINAL_PROMPT"], "0")
 
+    def test_scan_without_github_token_runs_unauthenticated(self) -> None:
+        captured: dict = {}
+
+        def fake_runner(command, **kwargs):
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = scan_repository(
+                REPO,
+                output_dir=temp_dir,
+                github_token="",
+                runner=fake_runner,
+            )
+
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.findings, ())
+        self.assertNotIn("GITHUB_TOKEN", captured["kwargs"]["env"])
+
     def test_nonzero_exit_is_saved_without_stdout_or_stderr(self) -> None:
         def failing_runner(command, **kwargs):
             return subprocess.CompletedProcess(

@@ -10,7 +10,7 @@ Group=githawk
 WorkingDirectory=/opt/githawk/app
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/opt/githawk
-# Inject TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID and GITHUB_TOKEN with your host's environment manager.
+# Inject TELEGRAM_BOT_TOKEN (required) and GITHUB_TOKEN (optional) with your host's environment manager.
 ExecStart=/opt/githawk/app/.venv/bin/python /opt/githawk/app/bot.py
 Restart=on-failure
 RestartSec=10
