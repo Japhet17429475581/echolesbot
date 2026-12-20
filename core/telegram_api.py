@@ -33,6 +33,14 @@ class TelegramTransport(Protocol):
 
     def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> bool: ...
 
+    def send_document(
+        self,
+        chat_id: str | int,
+        filename: str,
+        content: bytes,
+        caption: str | None = None,
+    ) -> bool: ...
+
 
 class TelegramPollingTransport(TelegramTransport, Protocol):
     def get_updates(self, offset: int | None) -> list[dict[str, Any]] | None: ...
@@ -175,3 +183,49 @@ class TelegramClient:
         if text:
             payload["text"] = text[:200]
         return self._post_with_retries("answerCallbackQuery", payload, timeout=10, attempts=2)
+
+    def send_document(
+        self,
+        chat_id: str | int,
+        filename: str,
+        content: bytes,
+        caption: str | None = None,
+    ) -> bool:
+        data: dict[str, Any] = {"chat_id": chat_id}
+        if caption:
+            data["caption"] = caption[:1024]
+
+        for attempt in range(3):
+            files = {"document": (filename, content, "application/json")}
+            try:
+                response = requests.post(
+                    f"{self._base_url}/sendDocument",
+                    data=data,
+                    files=files,
+                    timeout=60,
+                )
+            except requests.RequestException as exc:
+                LOGGER.warning("Telegram API sendDocument request failed (%s)", type(exc).__name__)
+                response = None
+
+            if response is not None:
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = None
+                if (
+                    response.status_code == 200
+                    and isinstance(payload, dict)
+                    and payload.get("ok") is True
+                ):
+                    return True
+                error_code = payload.get("error_code") if isinstance(payload, dict) else None
+                LOGGER.warning(
+                    "Telegram API sendDocument failed (HTTP %s, error_code=%s)",
+                    response.status_code,
+                    error_code,
+                )
+
+            if attempt < 2:
+                time.sleep(attempt + 1)
+        return False

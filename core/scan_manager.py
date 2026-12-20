@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+import json
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -13,11 +15,44 @@ from core.config import Config
 from core.repo_list import GitHubRepo
 from core.repo_scanner import RepoScanResult, ScanMode, scan_repository
 from core.telegram_api import TelegramTransport
-from core.ui import format_repo_alert, format_scan_summary, scan_finished_keyboard
+from core.ui import format_scan_summary, scan_finished_keyboard
 
 
 LOGGER = logging.getLogger(__name__)
 ScanRepository = Callable[..., RepoScanResult]
+
+
+def build_telegram_report(
+    repository: GitHubRepo,
+    result: RepoScanResult,
+    mode: ScanMode,
+    report_number: int,
+) -> dict[str, Any]:
+    findings = [
+        {
+            "detector": finding.get("detector"),
+            "file": finding.get("file"),
+            "line": finding.get("line"),
+            "commit": finding.get("commit"),
+            "secret": finding.get("secret", ""),
+            "verification": finding.get("verification", "unknown"),
+        }
+        for finding in result.findings
+    ]
+    return {
+        "repository": repository.url,
+        "report_number": report_number,
+        "mode": mode.value,
+        "status": result.status,
+        "finding_count": len(findings),
+        "error": result.error,
+        "findings": findings,
+    }
+
+
+def report_filename(repository: GitHubRepo, report_number: int) -> str:
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{repository.owner}__{repository.name}")
+    return f"{safe_name}_{report_number}.json"
 
 
 @dataclass(frozen=True)
@@ -174,8 +209,20 @@ class ScanManager:
                     errors=len(errors),
                 )
 
-                if result.findings:
-                    self._telegram.send_message(chat_id, format_repo_alert(repo, result.findings, mode=mode))
+                filename = report_filename(repo, index)
+                report = build_telegram_report(repo, result, mode, index)
+                content = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+                caption = (
+                    f"{filename} · {repo.full_name} · "
+                    f"находок: {len(result.findings)} · статус: {result.status}"
+                )
+                if not self._telegram.send_document(
+                    chat_id,
+                    filename,
+                    content,
+                    caption=caption,
+                ):
+                    LOGGER.warning("Could not send JSON report for %s", repo.full_name)
         except Exception as exc:
             LOGGER.error("Scan worker failed unexpectedly (%s)", type(exc).__name__)
             errors.append("сканер: непредвиденная ошибка")

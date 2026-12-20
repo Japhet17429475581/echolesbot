@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import tempfile
 import threading
 import unittest
@@ -18,6 +19,7 @@ def _buttons(markup: dict | None) -> list[dict]:
 class FakeTelegram:
     def __init__(self) -> None:
         self.messages: list[dict] = []
+        self.documents: list[dict] = []
 
     def send_message(self, chat_id, text: str, reply_markup=None) -> bool:
         self.messages.append(
@@ -29,6 +31,23 @@ class FakeTelegram:
         return True
 
     def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> bool:
+        return True
+
+    def send_document(
+        self,
+        chat_id,
+        filename: str,
+        content: bytes,
+        caption: str | None = None,
+    ) -> bool:
+        self.documents.append(
+            {
+                "chat_id": str(chat_id),
+                "filename": filename,
+                "content": content,
+                "caption": caption,
+            }
+        )
         return True
 
 
@@ -90,9 +109,24 @@ class ScanManagerTests(unittest.TestCase):
                 self.assertEqual(call["mode"], ScanMode.VERIFIED)
                 self.assertIsNotNone(call["cancel_event"])
 
-            alert = telegram.messages[0]
-            self.assertIn("Verified-находки", alert["text"])
-            self.assertIn("FULL-SECRET-VALUE-0123456789", alert["text"])
+            self.assertEqual(len(telegram.messages), 1)
+            self.assertEqual([doc["filename"] for doc in telegram.documents], [
+                "acme__ok_1.json",
+                "acme__bad_2.json",
+            ])
+            ok_report = json.loads(telegram.documents[0]["content"].decode("utf-8"))
+            self.assertEqual(ok_report["repository"], "https://github.com/acme/ok")
+            self.assertEqual(ok_report["report_number"], 1)
+            self.assertEqual(ok_report["mode"], "verified")
+            self.assertEqual(ok_report["status"], "ok")
+            self.assertEqual(ok_report["finding_count"], 1)
+            self.assertEqual(ok_report["findings"][0]["secret"], "FULL-SECRET-VALUE-0123456789")
+            self.assertEqual(ok_report["findings"][0]["verification"], "verified")
+            bad_report = json.loads(telegram.documents[1]["content"].decode("utf-8"))
+            self.assertEqual(bad_report["report_number"], 2)
+            self.assertEqual(bad_report["status"], "error")
+            self.assertEqual(bad_report["finding_count"], 0)
+            self.assertEqual(bad_report["error"], "trufflehog exited with code 1")
 
             summary = telegram.messages[-1]
             self.assertIn("2/2", summary["text"])
@@ -122,6 +156,7 @@ class ScanManagerTests(unittest.TestCase):
             self.assertEqual(calls, ["Acme/Repo"])
             self.assertEqual(manager.progress().total, 1)
             self.assertEqual(manager.progress().completed, 1)
+            self.assertEqual([doc["filename"] for doc in telegram.documents], ["Acme__Repo_1.json"])
 
     def test_second_scan_is_rejected_while_first_is_running(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -144,7 +179,7 @@ class ScanManagerTests(unittest.TestCase):
             manager.wait(timeout=2)
             self.assertFalse(manager.is_running())
 
-    def test_unverified_mode_is_reflected_in_alert_and_summary(self) -> None:
+    def test_unverified_mode_is_reflected_in_report_and_summary(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config = self._config(temp_dir)
             telegram = FakeTelegram()
@@ -172,10 +207,11 @@ class ScanManagerTests(unittest.TestCase):
             self.assertTrue(manager.start([repo], "42", mode=ScanMode.UNVERIFIED))
             manager.wait(timeout=2)
 
-            alert = telegram.messages[0]["text"]
-            self.assertIn("Находки без проверки", alert)
-            self.assertIn("FULL-UNVERIFIED-SECRET-0123456789", alert)
-            self.assertIn("Проверка: unverified", alert)
+            self.assertEqual(len(telegram.messages), 1)
+            report = json.loads(telegram.documents[0]["content"].decode("utf-8"))
+            self.assertEqual(report["mode"], "unverified")
+            self.assertEqual(report["findings"][0]["secret"], "FULL-UNVERIFIED-SECRET-0123456789")
+            self.assertEqual(report["findings"][0]["verification"], "unverified")
             summary = telegram.messages[-1]["text"]
             self.assertIn("Режим: без проверки ключей", summary)
             self.assertIn("Находок: 1", summary)
@@ -244,6 +280,7 @@ class ScanManagerTests(unittest.TestCase):
             summary = telegram.messages[-1]["text"]
             self.assertIn("Сканирование отменено", summary)
             self.assertIn("Режим: без проверки ключей", summary)
+            self.assertEqual(telegram.documents, [])
 
     def test_unexpected_scanner_exception_is_reported_safely(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

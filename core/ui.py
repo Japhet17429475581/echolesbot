@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from enum import Enum
 from typing import Any
 
-from core.repo_list import GitHubRepo, RepoListError
+from core.repo_list import RepoListError
 from core.repo_scanner import ScanMode
 
 
@@ -80,7 +80,8 @@ def help_text() -> str:
         "Пример:\n"
         "https://github.com/owner/repository\n\n"
         "Также работают команды /scan, /status и /cancel.\n"
-        "В Telegram ключ показывается полностью; в JSON сохраняется только маска."
+        "После каждого репозитория приходит JSON-отчёт с полными находками; "
+        "локальный файл в results/ хранит только маску ключа."
     )
 
 
@@ -165,38 +166,6 @@ def status_keyboard(running: bool) -> dict[str, Any]:
             [_button("🏠 Меню", CallbackAction.MENU)],
         ]
     )
-
-
-def _display_secret(value: object) -> str:
-    if not isinstance(value, str) or not value:
-        return "[unavailable]"
-    cleaned = "".join(char for char in value if char in "\n\r\t" or char.isprintable())
-    return cleaned or "[unavailable]"
-
-
-def format_repo_alert(
-    repo: GitHubRepo,
-    findings: Sequence[Mapping[str, Any]],
-    mode: ScanMode = ScanMode.VERIFIED,
-) -> str:
-    title = "Verified-находки" if mode is ScanMode.VERIFIED else "Находки без проверки"
-    lines = [f"{title}: {repo.url} ({len(findings)})"]
-    for index, finding in enumerate(findings, start=1):
-        file_name = safe_field(finding.get("file"), 500)
-        line_number = finding.get("line")
-        location = f"{file_name}:{line_number}" if isinstance(line_number, int) else file_name
-        lines.extend(
-            [
-                "",
-                f"{index}. Детектор: {safe_field(finding.get('detector'), 100)}",
-                f"   Файл: {location}",
-                f"   Коммит: {safe_field(finding.get('commit'), 100)}",
-                f"   Ключ: {_display_secret(finding.get('secret'))}",
-            ]
-        )
-        if mode is ScanMode.UNVERIFIED:
-            lines.append(f"   Проверка: {safe_field(finding.get('verification', 'unverified'), 32)}")
-    return "\n".join(lines)
 
 
 def format_parse_errors(errors: Sequence[RepoListError], limit: int = 10) -> str:

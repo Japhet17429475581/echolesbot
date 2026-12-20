@@ -5,60 +5,13 @@ import unittest
 from unittest import mock
 
 import bot
-from core.repo_list import GitHubRepo
 from core.repo_scanner import ScanMode
 from core.storage import load_last_update_id
 from core.telegram_api import TelegramClient, split_message
-from core.ui import format_progress_text, format_repo_alert, format_scan_summary
-
-
-REPO = GitHubRepo("acme", "widgets", "https://github.com/acme/widgets")
+from core.ui import format_progress_text, format_scan_summary
 
 
 class UiFormattingTests(unittest.TestCase):
-    def test_alert_shows_full_secret_and_no_internal_extra_fields(self) -> None:
-        full_secret = "FULL-SECRET-VALUE-0123456789"
-        message = format_repo_alert(
-            REPO,
-            (
-                {
-                    "detector": "AWS",
-                    "file": "config/prod.env",
-                    "line": 7,
-                    "commit": "a" * 40,
-                    "secret": full_secret,
-                    "masked_secret": "UNIT-TES...",
-                    "verification": "verified",
-                },
-            ),
-        )
-
-        self.assertIn("Verified-находки", message)
-        self.assertIn("AWS", message)
-        self.assertIn("config/prod.env:7", message)
-        self.assertIn("a" * 40, message)
-        self.assertIn(full_secret, message)
-
-    def test_unverified_alert_is_labeled_and_shows_full_secret(self) -> None:
-        full_secret = "UNVERIFIED-FULL-SECRET-0123456789"
-        message = format_repo_alert(
-            REPO,
-            (
-                {
-                    "detector": "Generic",
-                    "file": "leak.txt",
-                    "commit": "b" * 40,
-                    "secret": full_secret,
-                    "verification": "unverified",
-                },
-            ),
-            mode=ScanMode.UNVERIFIED,
-        )
-
-        self.assertIn("Находки без проверки", message)
-        self.assertIn(full_secret, message)
-        self.assertIn("Проверка: unverified", message)
-
     def test_progress_text_handles_idle_and_running_states(self) -> None:
         idle = format_progress_text(
             running=False,
@@ -240,6 +193,35 @@ class TelegramClientTests(unittest.TestCase):
         self.assertTrue(client.answer_callback_query("callback-1", "Готово"))
         self.assertEqual(captured[0]["method"], "answerCallbackQuery")
         self.assertEqual(captured[0]["data"], {"callback_query_id": "callback-1", "text": "Готово"})
+
+    def test_send_document_uploads_json_as_multipart(self) -> None:
+        class OkResponse:
+            status_code = 200
+
+            @staticmethod
+            def json():
+                return {"ok": True, "result": {"message_id": 1}}
+
+        captured: dict = {}
+
+        def fake_post(url, data, files, timeout):
+            captured.update({"url": url, "data": data, "files": files, "timeout": timeout})
+            return OkResponse()
+
+        client = TelegramClient("unit-token")
+        content = b'{"repository":"https://github.com/acme/repo"}'
+        with mock.patch("core.telegram_api.requests.post", side_effect=fake_post):
+            result = client.send_document(
+                42,
+                "acme__repo_1.json",
+                content,
+                caption="acme__repo_1.json · находок: 0",
+            )
+
+        self.assertTrue(result)
+        self.assertTrue(captured["url"].endswith("/sendDocument"))
+        self.assertEqual(captured["files"]["document"], ("acme__repo_1.json", content, "application/json"))
+        self.assertEqual(captured["data"]["caption"], "acme__repo_1.json · находок: 0")
 
     def test_message_not_modified_is_not_logged_as_failure(self) -> None:
         class FakeResponse:
