@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 import logging
 from typing import Any
@@ -30,11 +30,13 @@ from core.github_discovery import (
     DiscoveryClient,
     DiscoveryConfigError,
     DiscoveryError,
+    DiscoveryResult,
     RepoSearchCandidate,
     RepoSearchFilters,
     parse_filter_form,
     preset_filters,
 )
+from core.discovery_history import DiscoveryHistory
 from core.repo_list import GitHubRepo
 from core.repo_scanner import ScanMode
 from core.scan_manager import ScanManager
@@ -76,11 +78,13 @@ class DiscoveryFlow:
         manager: ScanManager,
         discovery_client: DiscoveryClient,
         remember_scan: Callable[[str, tuple[GitHubRepo, ...], ScanMode], None],
+        history: DiscoveryHistory | None = None,
     ) -> None:
         self._telegram = telegram
         self._manager = manager
         self._discovery = discovery_client
         self._remember_scan = remember_scan
+        self._history = history if history is not None else DiscoveryHistory()
         self._sessions: OrderedDict[str, DiscoverySession] = OrderedDict()
         self._last_discoveries: OrderedDict[str, RememberedDiscovery] = OrderedDict()
         self._callbacks: dict[str, CallbackHandler] = {
@@ -152,6 +156,9 @@ class DiscoveryFlow:
 
     def clear(self, chat_id: str) -> None:
         self._sessions.pop(chat_id, None)
+
+    def remember_repos(self, repos: Iterable[GitHubRepo]) -> None:
+        self._history.remember(repos)
 
     def _edit_or_send(
         self,
@@ -341,8 +348,9 @@ class DiscoveryFlow:
         if session.mode is None:
             session.mode = ScanMode.VERIFIED
         self._edit_or_send(chat_id, message_id, discovery_searching_text(session.filters))
+        excluded = self._history.seen_keys()
         try:
-            result = self._discovery.search(session.filters)
+            result = self._discovery.search(session.filters, exclude=excluded)
         except DiscoveryError as exc:
             session.stage = "error"
             session.message_id = message_id
@@ -364,6 +372,21 @@ class DiscoveryFlow:
                 discovery_error_keyboard(),
             )
             return
+
+        seen = set(excluded)
+        unique_candidates: list[RepoSearchCandidate] = []
+        for candidate in result.candidates:
+            key = candidate.repo.full_name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique_candidates.append(candidate)
+        result = DiscoveryResult(
+            query=result.query,
+            total_count=result.total_count,
+            candidates=tuple(unique_candidates),
+        )
+        self._history.remember(result.candidates)
 
         session.stage = "preview"
         session.message_id = message_id

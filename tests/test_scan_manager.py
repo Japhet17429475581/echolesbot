@@ -102,6 +102,27 @@ class ScanManagerTests(unittest.TestCase):
                 {"rerun", "enter_links", "status", "menu", "close_actions"},
             )
 
+    def test_duplicate_repositories_are_scanned_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = self._config(temp_dir)
+            telegram = FakeTelegram()
+            calls: list[str] = []
+            first = GitHubRepo("Acme", "Repo", "https://github.com/Acme/Repo")
+            second = GitHubRepo("acme", "repo", "https://github.com/acme/repo")
+
+            def fake_scanner(**kwargs):
+                repo = kwargs["repo"]
+                calls.append(repo.full_name)
+                return RepoScanResult(repo, "ok", (), config.results_dir / "repo.json", None)
+
+            manager = ScanManager(config, telegram, scanner=fake_scanner)
+            self.assertTrue(manager.start([first, second, first], "42"))
+            manager.wait(timeout=2)
+
+            self.assertEqual(calls, ["Acme/Repo"])
+            self.assertEqual(manager.progress().total, 1)
+            self.assertEqual(manager.progress().completed, 1)
+
     def test_second_scan_is_rejected_while_first_is_running(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             config = self._config(temp_dir)

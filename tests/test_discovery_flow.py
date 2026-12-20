@@ -72,14 +72,22 @@ class FakeManager:
 class FakeDiscovery:
     def __init__(self) -> None:
         self.calls: list[RepoSearchFilters] = []
+        self.excludes: list[set[str]] = []
         self.error: Exception | None = None
 
-    def search(self, filters: RepoSearchFilters) -> DiscoveryResult:
+    def search(
+        self,
+        filters: RepoSearchFilters,
+        exclude: set[str] | None = None,
+    ) -> DiscoveryResult:
         self.calls.append(filters)
+        self.excludes.append(set(exclude or ()))
         if self.error is not None:
             raise self.error
+        call_number = len(self.calls)
+        repo_name = "telegram-bot" if call_number == 1 else f"telegram-bot-{call_number}"
         candidate = RepoSearchCandidate(
-            repo=GitHubRepo("acme", "telegram-bot", "https://github.com/acme/telegram-bot"),
+            repo=GitHubRepo("acme", repo_name, f"https://github.com/acme/{repo_name}"),
             stars=42,
             language="Python",
             updated_at="2026-12-18T10:00:00Z",
@@ -150,7 +158,9 @@ class DiscoveryFlowTests(unittest.TestCase):
         app.handle_update(_callback("discovery_replay_search", message_id=103))
         self.assertEqual(len(discovery.calls), 2)
         self.assertEqual(discovery.calls[1], filters)
+        self.assertIn("acme/telegram-bot", discovery.excludes[1])
         self.assertIn("Результаты GitHub Search", telegram.edits[-1]["text"])
+        self.assertIn("acme/telegram-bot-2", telegram.edits[-1]["text"])
 
     def test_custom_filters_are_entered_as_text_and_validated(self) -> None:
         app, telegram, _, discovery = self._app()
@@ -234,6 +244,39 @@ class DiscoveryFlowTests(unittest.TestCase):
         self.assertEqual(discovery.calls, [])
         self.assertEqual(len(manager.started), 1)
         self.assertEqual(manager.started[0]["repos"][0].url, "https://github.com/Owner/One")
+
+    def test_duplicate_candidates_are_filtered_even_if_client_returns_them_again(self) -> None:
+        class DuplicateDiscovery:
+            def search(self, filters, exclude=None):
+                candidate = RepoSearchCandidate(
+                    repo=GitHubRepo("acme", "same", "https://github.com/acme/same"),
+                    stars=1,
+                    language=None,
+                    updated_at="",
+                    pushed_at="",
+                    description="",
+                    size_kb=1,
+                    forks=0,
+                    is_fork=False,
+                    is_archived=False,
+                )
+                return DiscoveryResult(query=build_search_query(filters), total_count=1, candidates=(candidate,))
+
+        telegram = FakeTelegram()
+        app = BotApp(telegram, FakeManager(), DuplicateDiscovery())
+        app.handle_update(_callback("discovery_start"))
+        app.handle_update(_callback("discovery_mode_verified"))
+        app.handle_update(_callback("discovery_preset_small"))
+        app.handle_update(_callback("discovery_limit_5"))
+        self.assertIn("acme/same", telegram.edits[-1]["text"])
+
+        app.handle_update(_callback("discovery_refresh"))
+
+        self.assertIn("Подходящих новых репозиториев не найдено", telegram.edits[-1]["text"])
+        self.assertNotIn(
+            "discovery_run",
+            {button["callback_data"] for button in _buttons(telegram.edits[-1]["reply_markup"])},
+        )
 
 
 if __name__ == "__main__":

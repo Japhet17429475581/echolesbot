@@ -55,6 +55,17 @@ class ScanManager:
         mode: ScanMode = ScanMode.VERIFIED,
         completion_keyboard: dict[str, Any] | None = None,
     ) -> bool:
+        unique_repos: list[GitHubRepo] = []
+        seen_repos: set[str] = set()
+        for repo in repos:
+            key = repo.full_name.casefold()
+            if key in seen_repos:
+                continue
+            seen_repos.add(key)
+            unique_repos.append(repo)
+        if not unique_repos:
+            return False
+
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
@@ -63,7 +74,7 @@ class ScanManager:
             self._progress = ScanProgress(
                 running=True,
                 mode=mode,
-                total=len(repos),
+                total=len(unique_repos),
                 started_at=time.monotonic(),
             )
             finish_keyboard = (
@@ -71,7 +82,7 @@ class ScanManager:
             )
             self._thread = threading.Thread(
                 target=self._run,
-                args=(tuple(repos), chat_id, mode, cancel_event, finish_keyboard),
+                args=(tuple(unique_repos), chat_id, mode, cancel_event, finish_keyboard),
                 name="githawk-scanner",
                 daemon=True,
             )

@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from core.discovery_flow import DiscoveryFlow
+from core.discovery_history import DiscoveryHistory
 from core.github_discovery import DiscoveryClient, GitHubDiscoveryClient
 from core.repo_list import GitHubRepo, parse_repo_lines
 from core.repo_scanner import ScanMode
@@ -45,6 +46,7 @@ class BotApp:
         telegram: TelegramTransport,
         manager: ScanManager,
         discovery_client: DiscoveryClient | None = None,
+        discovery_history: DiscoveryHistory | None = None,
     ) -> None:
         self._telegram = telegram
         self._manager = manager
@@ -55,6 +57,7 @@ class BotApp:
             manager,
             discovery_client if discovery_client is not None else GitHubDiscoveryClient(),
             self._remember_scan,
+            discovery_history,
         )
         self._callback_handlers: dict[str, CallbackHandler] = {
             CallbackAction.ENTER_LINKS.value: self._on_enter_links,
@@ -71,6 +74,7 @@ class BotApp:
         self._last_scans.move_to_end(chat_id)
         while len(self._last_scans) > MAX_REMEMBERED_CHATS:
             self._last_scans.popitem(last=False)
+        self._discovery.remember_repos(repos)
 
     def _last_scan_for(self, chat_id: str) -> RememberedScan | None:
         scan = self._last_scans.get(chat_id)

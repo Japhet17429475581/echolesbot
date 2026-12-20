@@ -19,6 +19,8 @@ MAX_DISCOVERY_LIMIT = 100
 MAX_QUERY_LENGTH = 256
 MAX_TOPICS = 5
 SEARCH_URL = "https://api.github.com/search/repositories"
+SEARCH_PAGE_SIZE = 100
+MAX_SEARCH_PAGES = 10
 
 _SORT_VALUES = {"best_match", "stars", "forks", "updated"}
 _ORDER_VALUES = {"asc", "desc"}
@@ -103,7 +105,11 @@ class DiscoveryResult:
 
 
 class DiscoveryClient(Protocol):
-    def search(self, filters: RepoSearchFilters) -> DiscoveryResult: ...
+    def search(
+        self,
+        filters: RepoSearchFilters,
+        exclude: set[str] | None = None,
+    ) -> DiscoveryResult: ...
 
 
 def _validate_optional_nonnegative(name: str, value: int | None) -> None:
@@ -435,8 +441,7 @@ class GitHubDiscoveryClient:
         self._timeout = timeout
         self._requester = requester
 
-    def search(self, filters: RepoSearchFilters) -> DiscoveryResult:
-        query = build_search_query(filters)
+    def _headers(self) -> dict[str, str]:
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -444,11 +449,19 @@ class GitHubDiscoveryClient:
         }
         if self._github_token:
             headers["Authorization"] = f"Bearer {self._github_token}"
+        return headers
 
+    def _request_page(
+        self,
+        query: str,
+        filters: RepoSearchFilters,
+        page: int,
+        headers: dict[str, str],
+    ) -> tuple[list[Any], int]:
         params: dict[str, Any] = {
             "q": query,
-            "per_page": filters.limit,
-            "page": 1,
+            "per_page": SEARCH_PAGE_SIZE,
+            "page": page,
         }
         if filters.sort != "best_match":
             params["sort"] = filters.sort
@@ -483,12 +496,52 @@ class GitHubDiscoveryClient:
             raise DiscoveryError("GitHub API вернул неожиданный формат ответа.")
 
         raw_items = payload["items"]
-        candidates = tuple(
-            candidate
-            for item in raw_items[: filters.limit]
-            if (candidate := _candidate_from_item(item)) is not None
-        )
         total_count = payload.get("total_count")
         if not isinstance(total_count, int) or isinstance(total_count, bool):
-            total_count = len(candidates)
-        return DiscoveryResult(query=query, total_count=total_count, candidates=candidates)
+            total_count = len(raw_items)
+        return raw_items, total_count
+
+    def search(
+        self,
+        filters: RepoSearchFilters,
+        exclude: set[str] | None = None,
+    ) -> DiscoveryResult:
+        query = build_search_query(filters)
+        headers = self._headers()
+        seen = {item.strip().casefold() for item in (exclude or set()) if item.strip()}
+        candidates: list[RepoSearchCandidate] = []
+        total_count = 0
+
+        for page in range(1, MAX_SEARCH_PAGES + 1):
+            try:
+                raw_items, page_total = self._request_page(query, filters, page, headers)
+            except DiscoveryError:
+                if candidates:
+                    break
+                raise
+
+            if page == 1:
+                total_count = page_total
+            if not raw_items:
+                break
+
+            for item in raw_items:
+                candidate = _candidate_from_item(item)
+                if candidate is None:
+                    continue
+                key = candidate.repo.full_name.casefold()
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(candidate)
+                if len(candidates) >= filters.limit:
+                    break
+
+            if len(candidates) >= filters.limit or len(raw_items) < SEARCH_PAGE_SIZE:
+                break
+
+        return DiscoveryResult(
+            query=query,
+            total_count=total_count if total_count else len(candidates),
+            candidates=tuple(candidates),
+        )

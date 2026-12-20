@@ -156,7 +156,7 @@ class GitHubDiscoveryClientTests(unittest.TestCase):
 
         self.assertEqual(captured["url"], "https://api.github.com/search/repositories")
         self.assertEqual(captured["headers"]["Authorization"], "Bearer unit-token")
-        self.assertEqual(captured["params"]["per_page"], 5)
+        self.assertEqual(captured["params"]["per_page"], 100)
         self.assertEqual(captured["params"]["sort"], "stars")
         self.assertEqual(captured["params"]["order"], "asc")
         self.assertIn("stars:0..49", captured["params"]["q"])
@@ -180,7 +180,48 @@ class GitHubDiscoveryClientTests(unittest.TestCase):
 
         self.assertNotIn("Authorization", captured["headers"])
         self.assertNotIn("sort", captured["params"])
-        self.assertEqual(captured["params"]["per_page"], 3)
+        self.assertEqual(captured["params"]["per_page"], 100)
+
+    def test_search_paginates_and_skips_seen_and_duplicate_repositories(self) -> None:
+        seen_item = {
+            "html_url": "https://github.com/acme/seen",
+            "stargazers_count": 1,
+        }
+        item_one = {
+            "html_url": "https://github.com/acme/new-one",
+            "stargazers_count": 10,
+            "language": "Python",
+        }
+        item_two = {
+            "html_url": "https://github.com/acme/new-two",
+            "stargazers_count": 20,
+            "language": "Python",
+        }
+        pages: list[int] = []
+
+        def requester(url, **kwargs):
+            params = kwargs["params"]
+            pages.append(params["page"])
+            self.assertEqual(params["per_page"], 100)
+            if params["page"] == 1:
+                return FakeResponse(200, {"total_count": 500, "items": [seen_item] * 100})
+            return FakeResponse(
+                200,
+                {"total_count": 500, "items": [item_one, item_two, item_one]},
+            )
+
+        client = GitHubDiscoveryClient(requester=requester)
+        result = client.search(
+            RepoSearchFilters(limit=2),
+            exclude={"ACME/SEEN"},
+        )
+
+        self.assertEqual(pages, [1, 2])
+        self.assertEqual(result.total_count, 500)
+        self.assertEqual(
+            [candidate.repo.full_name for candidate in result.candidates],
+            ["acme/new-one", "acme/new-two"],
+        )
 
     def test_rate_limit_error_is_user_safe(self) -> None:
         def requester(url, **kwargs):

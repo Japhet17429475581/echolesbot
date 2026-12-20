@@ -152,7 +152,7 @@ def discovery_preview_text(result: DiscoveryResult, mode: ScanMode) -> str:
         "",
     ]
     if not result.candidates:
-        lines.append("Ничего не найдено. Измени фильтры и повтори поиск.")
+        lines.append("Подходящих новых репозиториев не найдено. Измени фильтры или повтори поиск позже.")
         return "\n".join(lines)
 
     preview_limit = 10
