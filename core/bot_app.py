@@ -11,6 +11,21 @@ from typing import Any
 from core.discovery_flow import DiscoveryFlow
 from core.discovery_history import DiscoveryHistory
 from core.github_discovery import DiscoveryClient, GitHubDiscoveryClient
+from core.reply_keyboard import (
+    BTN_CANCEL_ACTIONS,
+    BTN_CANCEL_SCAN,
+    BTN_DISCOVERY,
+    BTN_HELP,
+    BTN_LINKS_UNVERIFIED,
+    BTN_LINKS_VERIFIED,
+    BTN_MENU,
+    BTN_REPEAT_SCAN,
+    BTN_REPEAT_SEARCH,
+    BTN_SKIP_REPO,
+    BTN_STATUS,
+    main_reply_keyboard,
+    scan_reply_keyboard,
+)
 from core.repo_list import GitHubRepo, parse_repo_lines
 from core.repo_scanner import ScanMode
 from core.scan_manager import ScanManager
@@ -23,9 +38,7 @@ from core.ui import (
     help_text,
     input_keyboard,
     input_prompt_text,
-    main_menu_keyboard,
     menu_text,
-    scan_started_keyboard,
     status_keyboard,
 )
 
@@ -100,6 +113,7 @@ class BotApp:
             total=progress.total,
             findings=progress.findings,
             errors=progress.errors,
+            skipped=progress.skipped,
             current_repo=progress.current_repo,
             elapsed_seconds=elapsed,
             last_repo_count=len(last_scan.repos) if last_scan is not None else None,
@@ -125,6 +139,95 @@ class BotApp:
             chat_id,
             self._progress_text(chat_id),
             reply_markup=status_keyboard(progress.running),
+        )
+
+    def _current_reply_keyboard(self) -> dict[str, Any]:
+        if self._manager.is_running():
+            return scan_reply_keyboard()
+        return main_reply_keyboard()
+
+    def _show_menu(self, chat_id: str) -> None:
+        self._pending_modes.pop(chat_id, None)
+        self._discovery.clear(chat_id)
+        self._telegram.send_message(
+            chat_id,
+            menu_text(),
+            reply_markup=self._current_reply_keyboard(),
+        )
+
+    def _send_help(self, chat_id: str) -> None:
+        self._telegram.send_message(
+            chat_id,
+            help_text(),
+            reply_markup=self._current_reply_keyboard(),
+        )
+
+    def _rerun_last_scan(self, chat_id: str, callback_id: str | None = None) -> None:
+        last_scan = self._last_scan_for(chat_id)
+        if last_scan is None:
+            if callback_id is not None:
+                self._telegram.answer_callback_query(callback_id, "Сначала пришли список ссылок")
+            else:
+                self._telegram.send_message(
+                    chat_id,
+                    "Сначала пришли список ссылок или выполни автопоиск.",
+                    reply_markup=self._current_reply_keyboard(),
+                )
+            return
+        if self._manager.start(last_scan.repos, chat_id, mode=last_scan.mode):
+            if callback_id is not None:
+                self._telegram.answer_callback_query(callback_id, "Повторяю скан")
+            mode_label = "без проверки" if last_scan.mode is ScanMode.UNVERIFIED else "verified"
+            self._telegram.send_message(
+                chat_id,
+                f"🔁 Повторно запускаю скан: {len(last_scan.repos)} реп. Режим: {mode_label}.",
+                reply_markup=scan_reply_keyboard(),
+            )
+            return
+        if callback_id is not None:
+            self._telegram.answer_callback_query(callback_id, "Скан уже выполняется")
+        else:
+            self._telegram.send_message(
+                chat_id,
+                "⏳ Скан уже выполняется.",
+                reply_markup=scan_reply_keyboard(),
+            )
+
+    def _cancel_scan_from_reply(self, chat_id: str) -> None:
+        if self._manager.cancel():
+            self._telegram.send_message(
+                chat_id,
+                "⏹ Останавливаю скан…",
+                reply_markup=scan_reply_keyboard(),
+            )
+            return
+        self._telegram.send_message(
+            chat_id,
+            "Скан уже не выполняется.",
+            reply_markup=main_reply_keyboard(),
+        )
+
+    def _skip_repo_from_reply(self, chat_id: str) -> None:
+        if self._manager.skip_current():
+            self._telegram.send_message(
+                chat_id,
+                "⏭ Пропускаю текущий репозиторий…",
+                reply_markup=scan_reply_keyboard(),
+            )
+            return
+        self._telegram.send_message(
+            chat_id,
+            "Сейчас нет активного репозитория для пропуска.",
+            reply_markup=self._current_reply_keyboard(),
+        )
+
+    def _close_actions_from_reply(self, chat_id: str) -> None:
+        self._pending_modes.pop(chat_id, None)
+        self._discovery.clear(chat_id)
+        self._telegram.send_message(
+            chat_id,
+            "✖️ Действия закрыты.",
+            reply_markup=main_reply_keyboard(),
         )
 
     def _prompt_for_links(
@@ -162,13 +265,13 @@ class BotApp:
             self._telegram.send_message(
                 chat_id,
                 f"✅ Принял ссылок: {len(parsed.repos)}. Режим: {mode_label}. Скан запущен.",
-                reply_markup=scan_started_keyboard(),
+                reply_markup=scan_reply_keyboard(),
             )
         else:
             self._telegram.send_message(
                 chat_id,
                 "⏳ Скан уже выполняется. Новый список не запущен.",
-                reply_markup=status_keyboard(True),
+                reply_markup=scan_reply_keyboard(),
             )
 
     def _on_enter_links(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
@@ -212,53 +315,11 @@ class BotApp:
         self._edit_or_send(chat_id, message_id, help_text(), back_to_menu_keyboard())
 
     def _on_menu(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
-        self._pending_modes.pop(chat_id, None)
-        self._discovery.clear(chat_id)
         self._telegram.answer_callback_query(callback_id)
-        self._edit_or_send(chat_id, message_id, menu_text(), main_menu_keyboard())
-
-    def _on_close_actions(
-        self,
-        callback_id: str,
-        chat_id: str,
-        message_id: int | None,
-        message_text: object,
-    ) -> None:
-        self._pending_modes.pop(chat_id, None)
-        self._discovery.clear(chat_id)
-        self._telegram.answer_callback_query(callback_id, "Действия закрыты")
-        if message_id is not None and isinstance(message_text, str) and message_text.strip():
-            if self._telegram.edit_message_text(
-                chat_id,
-                message_id,
-                message_text,
-                reply_markup={"inline_keyboard": []},
-            ):
-                return
-        self._telegram.send_message(chat_id, menu_text(), reply_markup=main_menu_keyboard())
+        self._show_menu(chat_id)
 
     def _on_rerun(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
-        last_scan = self._last_scan_for(chat_id)
-        if last_scan is None:
-            self._telegram.answer_callback_query(callback_id, "Сначала пришли список ссылок")
-            return
-        if self._manager.start(last_scan.repos, chat_id, mode=last_scan.mode):
-            mode_label = "без проверки" if last_scan.mode is ScanMode.UNVERIFIED else "verified"
-            self._telegram.answer_callback_query(callback_id, "Повторяю скан")
-            self._edit_or_send(
-                chat_id,
-                message_id,
-                f"🔁 Повторно запускаю скан: {len(last_scan.repos)} реп. Режим: {mode_label}.",
-                scan_started_keyboard(),
-            )
-            return
-        self._telegram.answer_callback_query(callback_id, "Скан уже выполняется")
-        self._edit_or_send(
-            chat_id,
-            message_id,
-            self._progress_text(chat_id),
-            status_keyboard(True),
-        )
+        self._rerun_last_scan(chat_id, callback_id=callback_id)
 
     def _handle_callback_query(self, callback: dict[str, Any]) -> None:
         callback_id = callback.get("id")
@@ -281,9 +342,6 @@ class BotApp:
             else None
         )
         data = callback.get("data")
-        if data == CallbackAction.CLOSE_ACTIONS.value:
-            self._on_close_actions(callback_id, chat_id, message_id, message.get("text"))
-            return
         if isinstance(data, str) and self._discovery.handle_callback(
             data, callback_id, chat_id, message_id
         ):
@@ -293,6 +351,46 @@ class BotApp:
             self._telegram.answer_callback_query(callback_id, "Неизвестное действие")
             return
         handler(callback_id, chat_id, message_id)
+
+    def _handle_reply_button(self, chat_id: str, text: str) -> bool:
+        if text == BTN_DISCOVERY:
+            self._pending_modes.pop(chat_id, None)
+            self._discovery.clear(chat_id)
+            self._discovery.begin_from_message(chat_id)
+            return True
+        if text == BTN_LINKS_VERIFIED:
+            self._discovery.clear(chat_id)
+            self._prompt_for_links(chat_id, ScanMode.VERIFIED)
+            return True
+        if text == BTN_LINKS_UNVERIFIED:
+            self._discovery.clear(chat_id)
+            self._prompt_for_links(chat_id, ScanMode.UNVERIFIED)
+            return True
+        if text == BTN_STATUS:
+            self._send_progress(chat_id)
+            return True
+        if text == BTN_REPEAT_SCAN:
+            self._rerun_last_scan(chat_id)
+            return True
+        if text == BTN_REPEAT_SEARCH:
+            self._discovery.replay_last_from_message(chat_id)
+            return True
+        if text == BTN_MENU:
+            self._show_menu(chat_id)
+            return True
+        if text == BTN_HELP:
+            self._send_help(chat_id)
+            return True
+        if text == BTN_CANCEL_SCAN:
+            self._cancel_scan_from_reply(chat_id)
+            return True
+        if text == BTN_SKIP_REPO:
+            self._skip_repo_from_reply(chat_id)
+            return True
+        if text == BTN_CANCEL_ACTIONS:
+            self._close_actions_from_reply(chat_id)
+            return True
+        return False
 
     def handle_update(self, update: dict[str, Any]) -> None:
         callback = update.get("callback_query")
@@ -316,21 +414,32 @@ class BotApp:
             return
 
         raw_text = text.strip()
+        if self._handle_reply_button(chat_id, raw_text):
+            return
         lines = raw_text.splitlines()
         first_parts = lines[0].strip().split(maxsplit=1)
         command = first_parts[0].split("@", 1)[0].lower()
 
         if command == "/start":
+            self._pending_modes.pop(chat_id, None)
             self._discovery.clear(chat_id)
-            self._telegram.send_message(chat_id, menu_text(), reply_markup=main_menu_keyboard())
+            self._telegram.send_message(
+                chat_id,
+                menu_text(),
+                reply_markup=self._current_reply_keyboard(),
+            )
             return
         if command == "/help":
-            self._telegram.send_message(chat_id, help_text(), reply_markup=back_to_menu_keyboard())
+            self._send_help(chat_id)
             return
         if command == "/cancel":
             self._pending_modes.pop(chat_id, None)
             self._discovery.clear(chat_id)
-            self._telegram.send_message(chat_id, menu_text(), reply_markup=main_menu_keyboard())
+            self._telegram.send_message(
+                chat_id,
+                menu_text(),
+                reply_markup=self._current_reply_keyboard(),
+            )
             return
         if command == "/status":
             self._send_progress(chat_id)

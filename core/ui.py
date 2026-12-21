@@ -31,8 +31,6 @@ class CallbackAction(str, Enum):
     DISCOVERY_REFRESH = "discovery_refresh"
     DISCOVERY_EDIT = "discovery_edit"
     DISCOVERY_CANCEL = "discovery_cancel"
-    DISCOVERY_REPLAY_SEARCH = "discovery_replay_search"
-    CLOSE_ACTIONS = "close_actions"
     CANCEL_SCAN = "cancel_scan"
     STATUS = "status"
     RERUN = "rerun"
@@ -72,7 +70,7 @@ def help_text() -> str:
         "• 📋 Ввести ссылки (без проверки) — TruffleHog только ищет совпадения без live-проверки.\n\n"
         "1. Нажми одну из кнопок ввода.\n"
         "2. Пришли ссылки одним сообщением: одна ссылка на строку.\n"
-        "3. Во время скана доступна кнопка «⏹ Отменить скан».\n\n"
+        "3. Во время скана внизу доступны reply-кнопки «⏹ Отменить скан» и «⏭ Пропустить репозиторий».\n\n"
         "🔎 Автопоиск репозиториев ищет публичные репозитории через GitHub Search API "
         "по пресету или собственным фильтрам (язык, темы, звёзды, свежесть, лимит).\n"
         "🔄 Повторить поиск запускает тот же поисковый запрос заново, "
@@ -101,54 +99,12 @@ def input_prompt_text(mode: ScanMode = ScanMode.VERIFIED) -> str:
     )
 
 
-def main_menu_keyboard() -> dict[str, Any]:
-    return _keyboard(
-        [
-            [_button("🔎 Автопоиск репозиториев", CallbackAction.DISCOVERY_START)],
-            [_button("✅ Ввести ссылки (verified)", CallbackAction.ENTER_LINKS)],
-            [_button("📋 Ввести ссылки (без проверки)", CallbackAction.ENTER_LINKS_UNVERIFIED)],
-            [
-                _button("📊 Статус", CallbackAction.STATUS),
-                _button("❓ Помощь", CallbackAction.HELP),
-            ],
-            [
-                _button("🔁 Повторить скан", CallbackAction.RERUN),
-                _button("🔄 Повторить поиск", CallbackAction.DISCOVERY_REPLAY_SEARCH),
-            ],
-        ]
-    )
-
-
 def input_keyboard() -> dict[str, Any]:
     return _keyboard([[_button("✖️ Отмена", CallbackAction.MENU)]])
 
 
 def back_to_menu_keyboard() -> dict[str, Any]:
     return _keyboard([[_button("🏠 Меню", CallbackAction.MENU)]])
-
-
-def scan_started_keyboard() -> dict[str, Any]:
-    return _keyboard(
-        [
-            [_button("📊 Статус", CallbackAction.STATUS), _button("❓ Помощь", CallbackAction.HELP)],
-            [_button("⏹ Отменить скан", CallbackAction.CANCEL_SCAN)],
-        ]
-    )
-
-
-def scan_finished_keyboard(mode: ScanMode = ScanMode.VERIFIED) -> dict[str, Any]:
-    new_list_action = (
-        CallbackAction.ENTER_LINKS_UNVERIFIED
-        if mode is ScanMode.UNVERIFIED
-        else CallbackAction.ENTER_LINKS
-    )
-    return _keyboard(
-        [
-            [_button("🔁 Повторить", CallbackAction.RERUN), _button("📝 Новый список", new_list_action)],
-            [_button("📊 Статус", CallbackAction.STATUS), _button("🏠 Меню", CallbackAction.MENU)],
-            [_button("✖️ Отмена", CallbackAction.CLOSE_ACTIONS)],
-        ]
-    )
 
 
 def status_keyboard(running: bool) -> dict[str, Any]:
@@ -185,6 +141,7 @@ def format_scan_summary(
     findings: int,
     errors: Sequence[str],
     elapsed: float,
+    skipped: int = 0,
     mode: ScanMode = ScanMode.VERIFIED,
     cancelled: bool = False,
 ) -> str:
@@ -192,6 +149,7 @@ def format_scan_summary(
         "⏹ Сканирование отменено." if cancelled else "Сканирование завершено.",
         "Режим: без проверки ключей" if mode is ScanMode.UNVERIFIED else "Режим: verified",
         f"Репозиториев обработано: {completed}/{total}",
+        f"Пропущено репозиториев: {skipped}",
         f"Находок: {findings}" if mode is ScanMode.UNVERIFIED else f"Verified-находок: {findings}",
         f"Ошибок сканирования: {len(errors)}",
         f"Время: {elapsed:.1f} с",
@@ -213,6 +171,7 @@ def format_progress_text(
     total: int,
     findings: int,
     errors: int,
+    skipped: int = 0,
     current_repo: str,
     elapsed_seconds: float,
     last_repo_count: int | None,
@@ -230,6 +189,7 @@ def format_progress_text(
         f"Прогресс: {completed}/{total}\n"
         f"Текущий репозиторий: {safe_field(current_repo, 200)}\n"
         f"{finding_label}: {findings}\n"
+        f"Пропущено: {skipped}\n"
         f"Ошибок: {errors}\n"
         f"Прошло: {elapsed_seconds:.1f} с"
     )

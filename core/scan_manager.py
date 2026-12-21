@@ -12,10 +12,11 @@ import time
 from typing import Any
 
 from core.config import Config
+from core.reply_keyboard import finished_reply_keyboard
 from core.repo_list import GitHubRepo
 from core.repo_scanner import RepoScanResult, ScanMode, scan_repository
 from core.telegram_api import TelegramTransport
-from core.ui import format_scan_summary, scan_finished_keyboard
+from core.ui import format_scan_summary
 
 
 LOGGER = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ class ScanProgress:
     cancelled: bool = False
     total: int = 0
     completed: int = 0
+    skipped: int = 0
     findings: int = 0
     errors: int = 0
     current_repo: str = ""
@@ -81,6 +83,9 @@ class ScanManager:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
+        self._skip_event = threading.Event()
+        self._stop_current_event = threading.Event()
+        self._current_repo_active = False
         self._progress = ScanProgress()
 
     def start(
@@ -88,7 +93,6 @@ class ScanManager:
         repos: Sequence[GitHubRepo],
         chat_id: str,
         mode: ScanMode = ScanMode.VERIFIED,
-        completion_keyboard: dict[str, Any] | None = None,
     ) -> bool:
         unique_repos: list[GitHubRepo] = []
         seen_repos: set[str] = set()
@@ -105,19 +109,21 @@ class ScanManager:
             if self._thread is not None and self._thread.is_alive():
                 return False
             cancel_event = threading.Event()
+            skip_event = threading.Event()
+            stop_current_event = threading.Event()
             self._cancel_event = cancel_event
+            self._skip_event = skip_event
+            self._stop_current_event = stop_current_event
+            self._current_repo_active = False
             self._progress = ScanProgress(
                 running=True,
                 mode=mode,
                 total=len(unique_repos),
                 started_at=time.monotonic(),
             )
-            finish_keyboard = (
-                completion_keyboard if completion_keyboard is not None else scan_finished_keyboard(mode)
-            )
             self._thread = threading.Thread(
                 target=self._run,
-                args=(tuple(unique_repos), chat_id, mode, cancel_event, finish_keyboard),
+                args=(tuple(unique_repos), chat_id, mode, cancel_event, skip_event, stop_current_event),
                 name="githawk-scanner",
                 daemon=True,
             )
@@ -133,6 +139,22 @@ class ScanManager:
             ):
                 return False
             self._cancel_event.set()
+            self._stop_current_event.set()
+            return True
+
+    def skip_current(self) -> bool:
+        with self._lock:
+            if (
+                not self._progress.running
+                or not self._current_repo_active
+                or self._thread is None
+                or not self._thread.is_alive()
+                or self._cancel_event.is_set()
+                or self._skip_event.is_set()
+            ):
+                return False
+            self._skip_event.set()
+            self._stop_current_event.set()
             return True
 
     def is_running(self) -> bool:
@@ -153,17 +175,29 @@ class ScanManager:
         with self._lock:
             self._progress = replace(self._progress, **changes)
 
+    def _begin_repo(self, repo: GitHubRepo) -> None:
+        with self._lock:
+            self._current_repo_active = True
+            self._progress = replace(self._progress, current_repo=repo.full_name)
+
+    def _finish_repo_activity(self) -> None:
+        with self._lock:
+            self._current_repo_active = False
+            self._progress = replace(self._progress, current_repo="")
+
     def _run(
         self,
         repos: tuple[GitHubRepo, ...],
         chat_id: str,
         mode: ScanMode,
         cancel_event: threading.Event,
-        finish_keyboard: dict[str, Any],
+        skip_event: threading.Event,
+        stop_current_event: threading.Event,
     ) -> None:
         started = time.monotonic()
         errors: list[str] = []
         completed = 0
+        skipped_count = 0
         findings_count = 0
         cancelled = False
 
@@ -172,7 +206,8 @@ class ScanManager:
                 if cancel_event.is_set():
                     cancelled = True
                     break
-                self._update_progress(current_repo=repo.full_name)
+
+                self._begin_repo(repo)
                 LOGGER.info("Scanning %s (%d/%d)", repo.full_name, index, len(repos))
                 try:
                     result: RepoScanResult = self._scanner(
@@ -182,19 +217,38 @@ class ScanManager:
                         timeout=self._config.scan_timeout,
                         trufflehog_bin=self._config.trufflehog_bin,
                         mode=mode,
-                        cancel_event=cancel_event,
+                        cancel_event=stop_current_event,
                     )
                 except Exception as exc:
+                    self._finish_repo_activity()
                     if cancel_event.is_set():
                         cancelled = True
                         break
+                    if skip_event.is_set():
+                        skip_event.clear()
+                        stop_current_event.clear()
+                        skipped_count += 1
+                        self._update_progress(skipped=skipped_count)
+                        continue
                     LOGGER.error("Repository scan failed for %s (%s)", repo.full_name, type(exc).__name__)
                     errors.append(f"{repo.full_name}: внутренняя ошибка сканирования")
                     completed += 1
                     self._update_progress(completed=completed, errors=len(errors))
                     continue
+                finally:
+                    if self._current_repo_active:
+                        self._finish_repo_activity()
 
-                if result.status == "cancelled" or cancel_event.is_set():
+                if cancel_event.is_set():
+                    cancelled = True
+                    break
+                if skip_event.is_set():
+                    skip_event.clear()
+                    stop_current_event.clear()
+                    skipped_count += 1
+                    self._update_progress(skipped=skipped_count)
+                    continue
+                if result.status == "cancelled":
                     cancelled = True
                     break
 
@@ -232,6 +286,7 @@ class ScanManager:
                 running=False,
                 cancelled=cancelled,
                 completed=completed,
+                skipped=skipped_count,
                 findings=findings_count,
                 errors=len(errors),
                 current_repo="",
@@ -239,10 +294,11 @@ class ScanManager:
             summary = format_scan_summary(
                 total=len(repos),
                 completed=completed,
+                skipped=skipped_count,
                 findings=findings_count,
                 errors=errors,
                 elapsed=elapsed,
                 mode=mode,
                 cancelled=cancelled,
             )
-            self._telegram.send_message(chat_id, summary, reply_markup=finish_keyboard)
+            self._telegram.send_message(chat_id, summary, reply_markup=finished_reply_keyboard())

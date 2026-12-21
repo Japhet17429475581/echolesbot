@@ -9,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Literal
@@ -84,9 +86,10 @@ def build_trufflehog_command(
     repo_url: str,
     trufflehog_bin: str = "trufflehog",
     mode: ScanMode | str = ScanMode.VERIFIED,
+    clone_path: str | None = None,
 ) -> list[str]:
     normalized_mode = _coerce_mode(mode)
-    return [
+    command = [
         trufflehog_bin,
         "github",
         "--repo",
@@ -94,6 +97,9 @@ def build_trufflehog_command(
         *_MODE_FLAGS[normalized_mode],
         *_COMMON_FLAGS,
     ]
+    if clone_path:
+        command.extend(["--clone-path", clone_path])
+    return command
 
 
 def _child_environment(github_token: str) -> dict[str, str]:
@@ -350,46 +356,51 @@ def scan_repository(
     normalized_mode = _coerce_mode(mode)
     result_path = result_path_for(output_dir, repo)
     result_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    command = build_trufflehog_command(repo.url, trufflehog_bin, normalized_mode)
+    clone_root = tempfile.mkdtemp(prefix="githawk_clone_") if runner is None else None
+    command = build_trufflehog_command(repo.url, trufflehog_bin, normalized_mode, clone_root)
     env = _child_environment(github_token)
     status: ScanStatus = "ok"
     error: str | None = None
     stdout = ""
 
-    if cancel_event is not None and cancel_event.is_set():
-        status, error = "cancelled", "scan cancelled"
-    elif runner is None:
-        status, error, stdout = _run_subprocess(command, env, timeout, cancel_event)
-    else:
-        try:
-            completed = runner(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-                env=env,
-            )
-        except FileNotFoundError:
-            status, error = "error", "trufflehog not found in PATH"
-        except subprocess.TimeoutExpired:
-            status, error = "timeout", f"scan exceeded {timeout} seconds"
-        except OSError:
-            status, error = "error", "failed to start trufflehog"
-        except Exception:
-            status, error = "error", "unexpected error while running trufflehog"
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            status, error = "cancelled", "scan cancelled"
+        elif runner is None:
+            status, error, stdout = _run_subprocess(command, env, timeout, cancel_event)
         else:
-            if cancel_event is not None and cancel_event.is_set():
-                status, error = "cancelled", "scan cancelled"
-            elif completed.returncode != 0:
-                status = "error"
-                error = f"trufflehog exited with code {int(completed.returncode)}"
+            try:
+                completed = runner(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout,
+                    check=False,
+                    env=env,
+                )
+            except FileNotFoundError:
+                status, error = "error", "trufflehog not found in PATH"
+            except subprocess.TimeoutExpired:
+                status, error = "timeout", f"scan exceeded {timeout} seconds"
+            except OSError:
+                status, error = "error", "failed to start trufflehog"
+            except Exception:
+                status, error = "error", "unexpected error while running trufflehog"
             else:
-                stdout = completed.stdout or ""
+                if cancel_event is not None and cancel_event.is_set():
+                    status, error = "cancelled", "scan cancelled"
+                elif completed.returncode != 0:
+                    status = "error"
+                    error = f"trufflehog exited with code {int(completed.returncode)}"
+                else:
+                    stdout = completed.stdout or ""
+    finally:
+        if clone_root is not None:
+            shutil.rmtree(clone_root, ignore_errors=True)
 
     findings = parse_findings(stdout, normalized_mode) if status == "ok" else []
     payload = {

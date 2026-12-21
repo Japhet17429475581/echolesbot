@@ -7,6 +7,14 @@ from unittest import mock
 
 from core.bot_app import BotApp, MAX_REMEMBERED_CHATS
 from core.config import BASE_DIR, ConfigError, load_config
+from core.reply_keyboard import (
+    BTN_CANCEL_ACTIONS,
+    BTN_CANCEL_SCAN,
+    BTN_REPEAT_SCAN,
+    BTN_SKIP_REPO,
+    main_reply_keyboard,
+    scan_reply_keyboard,
+)
 from core.repo_list import GitHubRepo
 from core.repo_scanner import ScanMode
 from core.scan_manager import ScanProgress
@@ -56,14 +64,15 @@ class FakeManager:
         self.current_progress = ScanProgress()
         self.start_result = True
         self.cancel_result = True
+        self.skip_result = True
         self.cancel_calls = 0
+        self.skip_calls = 0
 
     def start(
         self,
         repos,
         chat_id: str,
         mode: ScanMode = ScanMode.VERIFIED,
-        completion_keyboard=None,
     ) -> bool:
         if not self.start_result:
             return False
@@ -74,12 +83,19 @@ class FakeManager:
         self.cancel_calls += 1
         return self.cancel_result
 
+    def skip_current(self) -> bool:
+        self.skip_calls += 1
+        return self.skip_result
+
+    def is_running(self) -> bool:
+        return self.current_progress.running
+
     def progress(self) -> ScanProgress:
         return self.current_progress
 
 
 class BotAppTests(unittest.TestCase):
-    def test_start_shows_inline_main_menu(self) -> None:
+    def test_start_shows_persistent_main_reply_keyboard(self) -> None:
         telegram = FakeTelegram()
         app = BotApp(telegram, FakeManager())
 
@@ -87,21 +103,18 @@ class BotAppTests(unittest.TestCase):
 
         message = telegram.messages[-1]
         self.assertIn("🦅 GitHawk", message["text"])
-        buttons = _buttons(message["reply_markup"])
-        self.assertEqual(
-            {button["callback_data"] for button in buttons},
-            {
-                "discovery_start",
-                "enter_links",
-                "enter_links_unverified",
-                "status",
-                "rerun",
-                "discovery_replay_search",
-                "help",
-            },
-        )
-        self.assertTrue(any("Ввести ссылки (verified)" in button["text"] for button in buttons))
-        self.assertTrue(any("без проверки" in button["text"] for button in buttons))
+        self.assertEqual(message["reply_markup"], main_reply_keyboard())
+        self.assertTrue(message["reply_markup"]["is_persistent"])
+        self.assertTrue(message["reply_markup"]["resize_keyboard"])
+        labels = [
+            button["text"]
+            for row in message["reply_markup"]["keyboard"]
+            for button in row
+        ]
+        self.assertIn("🔎 Автопоиск", labels)
+        self.assertIn("✅ Ссылки verified", labels)
+        self.assertIn("📋 Ссылки без проверки", labels)
+        self.assertIn("🔁 Повторить скан", labels)
 
     def test_manual_multiline_links_are_parsed_and_scanned_with_buttons(self) -> None:
         telegram = FakeTelegram()
@@ -133,10 +146,7 @@ class BotAppTests(unittest.TestCase):
         self.assertTrue(any("Принял ссылок: 2" in item["text"] for item in telegram.messages))
         self.assertTrue(any("Пропущено некорректных строк: 1" in item["text"] for item in telegram.messages))
         confirmation = telegram.messages[-1]
-        self.assertEqual(
-            {button["callback_data"] for button in _buttons(confirmation["reply_markup"])},
-            {"status", "help", "cancel_scan"},
-        )
+        self.assertEqual(confirmation["reply_markup"], scan_reply_keyboard())
 
     def test_scan_command_prompts_with_cancel_button(self) -> None:
         telegram = FakeTelegram()
@@ -229,29 +239,56 @@ class BotAppTests(unittest.TestCase):
         self.assertEqual(telegram.callback_answers[-1], ("callback-cancel", "Останавливаю скан"))
         self.assertIn("Останавливаю скан", telegram.edits[-1]["text"])
 
-    def test_close_actions_keeps_summary_and_removes_replay_keyboard(self) -> None:
+    def test_reply_cancel_button_returns_to_main_reply_keyboard(self) -> None:
         telegram = FakeTelegram()
         app = BotApp(telegram, FakeManager())
-        summary = "Сканирование завершено.\nVerified-находок: 2"
 
+        app.handle_update({"update_id": 1, "message": {"chat": {"id": 42}, "text": BTN_CANCEL_ACTIONS}})
+
+        self.assertEqual(telegram.messages[-1]["text"], "✖️ Действия закрыты.")
+        self.assertEqual(telegram.messages[-1]["reply_markup"], main_reply_keyboard())
+
+    def test_reply_skip_button_skips_current_repository(self) -> None:
+        telegram = FakeTelegram()
+        manager = FakeManager()
+        manager.current_progress = ScanProgress(running=True, current_repo="acme/big")
+        app = BotApp(telegram, manager)
+
+        app.handle_update({"update_id": 1, "message": {"chat": {"id": 42}, "text": BTN_SKIP_REPO}})
+
+        self.assertEqual(manager.skip_calls, 1)
+        self.assertIn("Пропускаю текущий репозиторий", telegram.messages[-1]["text"])
+        self.assertEqual(telegram.messages[-1]["reply_markup"], scan_reply_keyboard())
+
+    def test_reply_cancel_scan_button_stops_active_scan(self) -> None:
+        telegram = FakeTelegram()
+        manager = FakeManager()
+        manager.current_progress = ScanProgress(running=True, current_repo="acme/big")
+        app = BotApp(telegram, manager)
+
+        app.handle_update({"update_id": 1, "message": {"chat": {"id": 42}, "text": BTN_CANCEL_SCAN}})
+
+        self.assertEqual(manager.cancel_calls, 1)
+        self.assertIn("Останавливаю скан", telegram.messages[-1]["text"])
+        self.assertEqual(telegram.messages[-1]["reply_markup"], scan_reply_keyboard())
+
+    def test_reply_repeat_scan_button_restarts_last_scan(self) -> None:
+        telegram = FakeTelegram()
+        manager = FakeManager()
+        app = BotApp(telegram, manager)
         app.handle_update(
             {
-                "callback_query": {
-                    "id": "callback-close",
-                    "data": "close_actions",
-                    "message": {
-                        "message_id": 23,
-                        "chat": {"id": 42},
-                        "text": summary,
-                    },
-                }
+                "update_id": 1,
+                "message": {"chat": {"id": 42}, "text": "https://github.com/Owner/One"},
             }
         )
 
-        self.assertEqual(telegram.callback_answers[-1], ("callback-close", "Действия закрыты"))
-        edited = telegram.edits[-1]
-        self.assertEqual(edited["text"], summary)
-        self.assertEqual(edited["reply_markup"], {"inline_keyboard": []})
+        app.handle_update({"update_id": 2, "message": {"chat": {"id": 42}, "text": BTN_REPEAT_SCAN}})
+
+        self.assertEqual(len(manager.started), 2)
+        self.assertEqual(manager.started[1][0][0].url, "https://github.com/Owner/One")
+        self.assertIn("Повторно запускаю скан", telegram.messages[-1]["text"])
+        self.assertEqual(telegram.messages[-1]["reply_markup"], scan_reply_keyboard())
 
     def test_cancel_button_reports_when_scan_is_not_running(self) -> None:
         telegram = FakeTelegram()
@@ -327,7 +364,7 @@ class BotAppTests(unittest.TestCase):
         self.assertEqual(manager.started[1][0][0].url, "https://github.com/Owner/One")
         self.assertEqual(manager.started[1][2], ScanMode.VERIFIED)
         self.assertEqual(telegram.callback_answers[-1], ("callback-3", "Повторяю скан"))
-        self.assertIn("Повторно запускаю скан", telegram.edits[-1]["text"])
+        self.assertIn("Повторно запускаю скан", telegram.messages[-1]["text"])
 
     def test_menu_button_restores_main_menu(self) -> None:
         telegram = FakeTelegram()
@@ -343,9 +380,9 @@ class BotAppTests(unittest.TestCase):
             }
         )
 
-        edited = telegram.edits[-1]
-        self.assertIn("🦅 GitHawk", edited["text"])
-        self.assertEqual(len(_buttons(edited["reply_markup"])), 7)
+        message = telegram.messages[-1]
+        self.assertIn("🦅 GitHawk", message["text"])
+        self.assertEqual(message["reply_markup"], main_reply_keyboard())
 
     def test_scan_command_accepts_links_on_the_same_message(self) -> None:
         telegram = FakeTelegram()

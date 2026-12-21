@@ -11,7 +11,6 @@ from typing import Any
 from core.discovery_ui import (
     discovery_error_keyboard,
     discovery_error_text,
-    discovery_finished_keyboard,
     discovery_form_keyboard,
     discovery_form_prompt_text,
     discovery_limit_keyboard,
@@ -37,15 +36,14 @@ from core.github_discovery import (
     preset_filters,
 )
 from core.discovery_history import DiscoveryHistory
+from core.reply_keyboard import main_reply_keyboard, scan_reply_keyboard
 from core.repo_list import GitHubRepo
 from core.repo_scanner import ScanMode
 from core.scan_manager import ScanManager
 from core.telegram_api import TelegramTransport
 from core.ui import (
     CallbackAction,
-    main_menu_keyboard,
     menu_text,
-    scan_started_keyboard,
 )
 
 
@@ -126,7 +124,6 @@ class DiscoveryFlow:
             CallbackAction.DISCOVERY_REFRESH.value: self._on_refresh,
             CallbackAction.DISCOVERY_EDIT.value: self._on_edit,
             CallbackAction.DISCOVERY_CANCEL.value: self._on_cancel,
-            CallbackAction.DISCOVERY_REPLAY_SEARCH.value: self._on_replay_search,
         }
 
     def handle_callback(
@@ -159,6 +156,37 @@ class DiscoveryFlow:
 
     def remember_repos(self, repos: Iterable[GitHubRepo]) -> None:
         self._history.remember(repos)
+
+    def begin_from_message(self, chat_id: str) -> None:
+        session = DiscoverySession(stage="mode")
+        self._set_session(chat_id, session)
+        self._telegram.send_message(
+            chat_id,
+            discovery_mode_text(),
+            reply_markup=discovery_mode_keyboard(),
+        )
+
+    def replay_last_from_message(self, chat_id: str) -> None:
+        remembered = self._last_discoveries.get(chat_id)
+        if remembered is None:
+            self._telegram.send_message(
+                chat_id,
+                "Сначала выполни автопоиск репозиториев.",
+                reply_markup=main_reply_keyboard(),
+            )
+            return
+        self._last_discoveries.move_to_end(chat_id)
+        session = DiscoverySession(
+            mode=remembered.mode,
+            filters=remembered.filters,
+            stage="searching",
+        )
+        self._set_session(chat_id, session)
+        self._search_and_show(chat_id, None, session)
+
+    def _is_scan_running(self) -> bool:
+        checker = getattr(self._manager, "is_running", None)
+        return bool(checker()) if callable(checker) else False
 
     def _edit_or_send(
         self,
@@ -347,7 +375,8 @@ class DiscoveryFlow:
     ) -> None:
         if session.mode is None:
             session.mode = ScanMode.VERIFIED
-        self._edit_or_send(chat_id, message_id, discovery_searching_text(session.filters))
+        if message_id is not None:
+            self._edit_or_send(chat_id, message_id, discovery_searching_text(session.filters))
         excluded = self._history.seen_keys()
         try:
             result = self._discovery.search(session.filters, exclude=excluded)
@@ -411,22 +440,6 @@ class DiscoveryFlow:
         self._telegram.answer_callback_query(callback_id, "Обновляю выдачу")
         self._search_and_show(chat_id, message_id, session)
 
-    def _on_replay_search(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
-        remembered = self._last_discoveries.get(chat_id)
-        if remembered is None:
-            self._telegram.answer_callback_query(callback_id, "Сначала выполни автопоиск")
-            return
-        self._last_discoveries.move_to_end(chat_id)
-        session = DiscoverySession(
-            mode=remembered.mode,
-            filters=remembered.filters,
-            stage="searching",
-            message_id=message_id,
-        )
-        self._set_session(chat_id, session)
-        self._telegram.answer_callback_query(callback_id, "Повторяю поиск")
-        self._search_and_show(chat_id, message_id, session)
-
     def _on_edit(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
         session = self._sessions.get(chat_id)
         if session is None or session.mode is None:
@@ -452,7 +465,6 @@ class DiscoveryFlow:
             repos,
             chat_id,
             mode=session.mode,
-            completion_keyboard=discovery_finished_keyboard(),
         ):
             self._telegram.answer_callback_query(callback_id, "Скан уже выполняется")
             return
@@ -460,14 +472,21 @@ class DiscoveryFlow:
         self._remember_discovery(chat_id, session.mode, session.filters)
         self._sessions.pop(chat_id, None)
         self._telegram.answer_callback_query(callback_id, "Запускаю скан")
-        self._edit_or_send(
+        if message_id is not None:
+            self._telegram.edit_message_text(
+                chat_id,
+                message_id,
+                "▶️ Скан запущен. Отчёты придут JSON-файлами.",
+                reply_markup={"inline_keyboard": []},
+            )
+        self._telegram.send_message(
             chat_id,
-            message_id,
             discovery_scanning_started_text(len(repos), session.mode),
-            scan_started_keyboard(),
+            reply_markup=scan_reply_keyboard(),
         )
 
     def _on_cancel(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
         self._sessions.pop(chat_id, None)
         self._telegram.answer_callback_query(callback_id, "Отменено")
-        self._edit_or_send(chat_id, message_id, menu_text(), main_menu_keyboard())
+        reply_keyboard = scan_reply_keyboard() if self._is_scan_running() else main_reply_keyboard()
+        self._telegram.send_message(chat_id, menu_text(), reply_markup=reply_keyboard)

@@ -8,6 +8,11 @@ from core.github_discovery import (
     RepoSearchFilters,
     build_search_query,
 )
+from core.reply_keyboard import (
+    BTN_REPEAT_SCAN,
+    BTN_REPEAT_SEARCH,
+    scan_reply_keyboard,
+)
 from core.repo_list import GitHubRepo
 from core.repo_scanner import ScanMode
 
@@ -57,16 +62,18 @@ class FakeManager:
     def __init__(self) -> None:
         self.started: list[dict] = []
 
-    def start(self, repos, chat_id: str, mode=ScanMode.VERIFIED, completion_keyboard=None) -> bool:
+    def start(self, repos, chat_id: str, mode=ScanMode.VERIFIED) -> bool:
         self.started.append(
             {
                 "repos": tuple(repos),
                 "chat_id": chat_id,
                 "mode": mode,
-                "completion_keyboard": completion_keyboard,
             }
         )
         return True
+
+    def is_running(self) -> bool:
+        return False
 
 
 class FakeDiscovery:
@@ -142,25 +149,20 @@ class DiscoveryFlowTests(unittest.TestCase):
         started = manager.started[0]
         self.assertEqual(started["mode"], ScanMode.UNVERIFIED)
         self.assertEqual([repo.full_name for repo in started["repos"]], ["acme/telegram-bot"])
-        finished_callbacks = {
-            button["callback_data"] for button in _buttons(started["completion_keyboard"])
-        }
-        self.assertEqual(
-            finished_callbacks,
-            {"discovery_replay_search", "rerun", "discovery_start", "menu", "close_actions"},
-        )
+        self.assertIn("Скан запущен", telegram.messages[-1]["text"])
+        self.assertEqual(telegram.messages[-1]["reply_markup"], scan_reply_keyboard())
 
-        app.handle_update(_callback("rerun", message_id=102))
+        app.handle_update(_message(BTN_REPEAT_SCAN))
         self.assertEqual(len(manager.started), 2)
         self.assertEqual(manager.started[1]["mode"], ScanMode.UNVERIFIED)
         self.assertEqual(manager.started[1]["repos"], started["repos"])
 
-        app.handle_update(_callback("discovery_replay_search", message_id=103))
+        app.handle_update(_message(BTN_REPEAT_SEARCH))
         self.assertEqual(len(discovery.calls), 2)
         self.assertEqual(discovery.calls[1], filters)
         self.assertIn("acme/telegram-bot", discovery.excludes[1])
-        self.assertIn("Результаты GitHub Search", telegram.edits[-1]["text"])
-        self.assertIn("acme/telegram-bot-2", telegram.edits[-1]["text"])
+        self.assertIn("Результаты GitHub Search", telegram.messages[-1]["text"])
+        self.assertIn("acme/telegram-bot-2", telegram.messages[-1]["text"])
 
     def test_custom_filters_are_entered_as_text_and_validated(self) -> None:
         app, telegram, _, discovery = self._app()
@@ -226,10 +228,10 @@ class DiscoveryFlowTests(unittest.TestCase):
     def test_replay_search_without_previous_discovery(self) -> None:
         app, telegram, _, discovery = self._app()
 
-        app.handle_update(_callback("discovery_replay_search"))
+        app.handle_update(_message(BTN_REPEAT_SEARCH))
 
         self.assertEqual(discovery.calls, [])
-        self.assertEqual(telegram.callback_answers[-1], ("cb-discovery_replay_search", "Сначала выполни автопоиск"))
+        self.assertIn("Сначала выполни автопоиск", telegram.messages[-1]["text"])
 
     def test_cancel_command_clears_discovery_wizard_state(self) -> None:
         app, telegram, manager, discovery = self._app()

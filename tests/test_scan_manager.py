@@ -5,16 +5,10 @@ import threading
 import unittest
 
 from core.config import Config
+from core.reply_keyboard import finished_reply_keyboard
 from core.repo_list import GitHubRepo
 from core.repo_scanner import RepoScanResult, ScanMode
 from core.scan_manager import ScanManager
-
-
-def _buttons(markup: dict | None) -> list[dict]:
-    if not markup:
-        return []
-    return [button for row in markup.get("inline_keyboard", []) for button in row]
-
 
 class FakeTelegram:
     def __init__(self) -> None:
@@ -131,10 +125,7 @@ class ScanManagerTests(unittest.TestCase):
             summary = telegram.messages[-1]
             self.assertIn("2/2", summary["text"])
             self.assertIn("acme/bad: trufflehog exited with code 1", summary["text"])
-            self.assertEqual(
-                {button["callback_data"] for button in _buttons(summary["reply_markup"])},
-                {"rerun", "enter_links", "status", "menu", "close_actions"},
-            )
+            self.assertEqual(summary["reply_markup"], finished_reply_keyboard())
 
     def test_duplicate_repositories_are_scanned_once(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -215,30 +206,7 @@ class ScanManagerTests(unittest.TestCase):
             summary = telegram.messages[-1]["text"]
             self.assertIn("Режим: без проверки ключей", summary)
             self.assertIn("Находок: 1", summary)
-            self.assertIn(
-                "enter_links_unverified",
-                {button["callback_data"] for button in _buttons(telegram.messages[-1]["reply_markup"])},
-            )
-
-    def test_custom_completion_keyboard_is_used(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config = self._config(temp_dir)
-            telegram = FakeTelegram()
-            repo = GitHubRepo("acme", "done", "https://github.com/acme/done")
-
-            def empty_scanner(**kwargs):
-                return RepoScanResult(repo, "ok", (), config.results_dir / "done.json", None)
-
-            completion_keyboard = {
-                "inline_keyboard": [
-                    [{"text": "Replay", "callback_data": "discovery_replay_search"}]
-                ]
-            }
-            manager = ScanManager(config, telegram, scanner=empty_scanner)
-            manager.start([repo], "42", completion_keyboard=completion_keyboard)
-            manager.wait(timeout=2)
-
-            self.assertEqual(telegram.messages[-1]["reply_markup"], completion_keyboard)
+            self.assertEqual(telegram.messages[-1]["reply_markup"], finished_reply_keyboard())
 
     def test_cancel_stops_current_repo_and_skips_remaining(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -281,6 +249,50 @@ class ScanManagerTests(unittest.TestCase):
             self.assertIn("Сканирование отменено", summary)
             self.assertIn("Режим: без проверки ключей", summary)
             self.assertEqual(telegram.documents, [])
+
+    def test_skip_current_repo_continues_with_next_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = self._config(temp_dir)
+            telegram = FakeTelegram()
+            repos = [
+                GitHubRepo("acme", "first", "https://github.com/acme/first"),
+                GitHubRepo("acme", "second", "https://github.com/acme/second"),
+            ]
+            started = threading.Event()
+            scanned: list[str] = []
+
+            def skip_first_scanner(**kwargs):
+                repo = kwargs["repo"]
+                scanned.append(repo.name)
+                if repo.name == "first":
+                    started.set()
+                    stopped = kwargs["cancel_event"].wait(timeout=2)
+                    self.assertTrue(stopped)
+                    return RepoScanResult(
+                        repo,
+                        "cancelled",
+                        (),
+                        config.results_dir / "first.json",
+                        "scan cancelled",
+                    )
+                return RepoScanResult(repo, "ok", (), config.results_dir / "second.json", None)
+
+            manager = ScanManager(config, telegram, scanner=skip_first_scanner)
+            self.assertTrue(manager.start(repos, "42"))
+            self.assertTrue(started.wait(timeout=1))
+            self.assertTrue(manager.skip_current())
+            manager.wait(timeout=3)
+
+            self.assertEqual(scanned, ["first", "second"])
+            progress = manager.progress()
+            self.assertFalse(progress.cancelled)
+            self.assertEqual(progress.skipped, 1)
+            self.assertEqual(progress.completed, 1)
+            self.assertEqual(progress.total, 2)
+            self.assertEqual([doc["filename"] for doc in telegram.documents], ["acme__second_2.json"])
+            summary = telegram.messages[-1]["text"]
+            self.assertIn("Пропущено репозиториев: 1", summary)
+            self.assertEqual(telegram.messages[-1]["reply_markup"], finished_reply_keyboard())
 
     def test_unexpected_scanner_exception_is_reported_safely(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

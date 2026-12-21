@@ -192,19 +192,3 @@ def discovery_error_keyboard() -> dict[str, Any]:
 def discovery_scanning_started_text(count: int, mode: ScanMode) -> str:
     mode_label = "без проверки" if mode is ScanMode.UNVERIFIED else "verified"
     return f"✅ Принял {count} реп. из GitHub Search. Режим: {mode_label}. Скан запущен."
-
-
-def discovery_finished_keyboard() -> dict[str, Any]:
-    return _keyboard(
-        [
-            [
-                _button("🔄 Повторить поиск", CallbackAction.DISCOVERY_REPLAY_SEARCH),
-                _button("🔁 Повторить скан", CallbackAction.RERUN),
-            ],
-            [
-                _button("🏠 Меню", CallbackAction.MENU),
-                _button("🔎 Новый автопоиск", CallbackAction.DISCOVERY_START),
-            ],
-            [_button("✖️ Отмена", CallbackAction.CLOSE_ACTIONS)],
-        ]
-    )

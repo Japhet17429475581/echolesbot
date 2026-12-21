@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -195,6 +196,12 @@ class TruffleHogCommandTests(unittest.TestCase):
             ],
         )
 
+    def test_command_can_use_managed_clone_directory(self) -> None:
+        command = build_trufflehog_command(REPO.url, clone_path="/tmp/githawk-clone")
+
+        index = command.index("--clone-path")
+        self.assertEqual(command[index + 1], "/tmp/githawk-clone")
+
     def test_scan_uses_env_token_and_never_writes_raw_output(self) -> None:
         captured: dict = {}
         stdout = _json_line(
@@ -387,6 +394,24 @@ class TruffleHogCommandTests(unittest.TestCase):
 
         self.assertFalse(thread.is_alive())
         self.assertEqual(outcome["value"][:2], ("cancelled", "scan cancelled"))
+
+    def test_managed_clone_directory_is_cleaned_after_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            clone_dir = Path(temp_dir) / "clone"
+            clone_dir.mkdir()
+
+            with mock.patch("core.repo_scanner.tempfile.mkdtemp", return_value=str(clone_dir)), mock.patch(
+                "core.repo_scanner._run_subprocess",
+                return_value=("cancelled", "scan cancelled", ""),
+            ):
+                result = scan_repository(
+                    REPO,
+                    output_dir=Path(temp_dir) / "results",
+                    github_token="",
+                )
+
+            self.assertEqual(result.status, "cancelled")
+            self.assertFalse(clone_dir.exists())
 
 
 if __name__ == "__main__":
