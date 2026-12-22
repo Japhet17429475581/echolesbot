@@ -202,6 +202,12 @@ class TruffleHogCommandTests(unittest.TestCase):
         index = command.index("--clone-path")
         self.assertEqual(command[index + 1], "/tmp/githawk-clone")
 
+    def test_command_can_limit_internal_trufflehog_concurrency(self) -> None:
+        command = build_trufflehog_command(REPO.url, concurrency=3)
+
+        index = command.index("--concurrency")
+        self.assertEqual(command[index + 1], "3")
+
     def test_scan_uses_env_token_and_never_writes_raw_output(self) -> None:
         captured: dict = {}
         stdout = _json_line(

@@ -117,8 +117,17 @@ class BotApp:
             current_repo=progress.current_repo,
             elapsed_seconds=elapsed,
             last_repo_count=len(last_scan.repos) if last_scan is not None else None,
+            active_jobs=self._active_jobs(),
             mode=progress.mode,
         )
+
+    def _active_jobs(self) -> tuple[tuple[int, str], ...]:
+        getter = getattr(self._manager, "active_jobs", None)
+        return tuple(getter()) if callable(getter) else ()
+
+    def _status_markup(self) -> dict[str, Any]:
+        progress = self._manager.progress()
+        return status_keyboard(progress.running, active_jobs=self._active_jobs())
 
     def _edit_or_send(
         self,
@@ -134,11 +143,10 @@ class BotApp:
         self._telegram.send_message(chat_id, text, reply_markup=reply_markup)
 
     def _send_progress(self, chat_id: str) -> None:
-        progress = self._manager.progress()
         self._telegram.send_message(
             chat_id,
             self._progress_text(chat_id),
-            reply_markup=status_keyboard(progress.running),
+            reply_markup=self._status_markup(),
         )
 
     def _current_reply_keyboard(self) -> dict[str, Any]:
@@ -208,10 +216,16 @@ class BotApp:
         )
 
     def _skip_repo_from_reply(self, chat_id: str) -> None:
-        if self._manager.skip_current():
+        skipped_repo = self._manager.skip_current()
+        if skipped_repo:
+            message = (
+                f"⏭ Пропускаю {skipped_repo}…"
+                if isinstance(skipped_repo, str)
+                else "⏭ Пропускаю текущий репозиторий…"
+            )
             self._telegram.send_message(
                 chat_id,
-                "⏭ Пропускаю текущий репозиторий…",
+                message,
                 reply_markup=scan_reply_keyboard(),
             )
             return
@@ -297,17 +311,16 @@ class BotApp:
             chat_id,
             message_id,
             self._progress_text(chat_id),
-            status_keyboard(False),
+            self._status_markup(),
         )
 
     def _on_status(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
-        progress = self._manager.progress()
         self._telegram.answer_callback_query(callback_id, "Статус обновлён")
         self._edit_or_send(
             chat_id,
             message_id,
             self._progress_text(chat_id),
-            status_keyboard(progress.running),
+            self._status_markup(),
         )
 
     def _on_help(self, callback_id: str, chat_id: str, message_id: int | None) -> None:
@@ -342,6 +355,18 @@ class BotApp:
             else None
         )
         data = callback.get("data")
+        if isinstance(data, str) and data.startswith("skip_job:"):
+            try:
+                job_id = int(data.split(":", 1)[1])
+            except ValueError:
+                self._telegram.answer_callback_query(callback_id, "Некорректное задание")
+                return
+            skipper = getattr(self._manager, "skip_job", None)
+            if callable(skipper) and skipper(job_id):
+                self._telegram.answer_callback_query(callback_id, f"Пропускаю #{job_id}")
+            else:
+                self._telegram.answer_callback_query(callback_id, "Репозиторий уже завершён")
+            return
         if isinstance(data, str) and self._discovery.handle_callback(
             data, callback_id, chat_id, message_id
         ):

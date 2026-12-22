@@ -67,6 +67,8 @@ class FakeManager:
         self.skip_result = True
         self.cancel_calls = 0
         self.skip_calls = 0
+        self.job_skips: list[int] = []
+        self.active_job_list: tuple[tuple[int, str], ...] = ()
 
     def start(
         self,
@@ -86,6 +88,13 @@ class FakeManager:
     def skip_current(self) -> bool:
         self.skip_calls += 1
         return self.skip_result
+
+    def skip_job(self, job_id: int) -> bool:
+        self.job_skips.append(job_id)
+        return any(active_id == job_id for active_id, _ in self.active_job_list)
+
+    def active_jobs(self) -> tuple[tuple[int, str], ...]:
+        return self.active_job_list
 
     def is_running(self) -> bool:
         return self.current_progress.running
@@ -339,6 +348,42 @@ class BotAppTests(unittest.TestCase):
         self.assertIn("Verified-находок: 2", edited["text"])
         self.assertEqual(_buttons(edited["reply_markup"])[0]["callback_data"], "status")
 
+    def test_status_shows_parallel_jobs_and_skip_callbacks(self) -> None:
+        telegram = FakeTelegram()
+        manager = FakeManager()
+        manager.current_progress = ScanProgress(running=True, total=3, completed=1)
+        manager.active_job_list = ((2, "acme/backend"), (3, "acme/frontend"))
+        app = BotApp(telegram, manager)
+
+        app.handle_update(
+            {
+                "callback_query": {
+                    "id": "callback-status-workers",
+                    "data": "status",
+                    "message": {"message_id": 15, "chat": {"id": 42}},
+                }
+            }
+        )
+
+        edited = telegram.edits[-1]
+        self.assertIn("#2 acme/backend", edited["text"])
+        self.assertIn("#3 acme/frontend", edited["text"])
+        callbacks = {button["callback_data"] for button in _buttons(edited["reply_markup"])}
+        self.assertIn("skip_job:2", callbacks)
+        self.assertIn("skip_job:3", callbacks)
+
+        app.handle_update(
+            {
+                "callback_query": {
+                    "id": "callback-skip-job",
+                    "data": "skip_job:2",
+                    "message": {"message_id": 15, "chat": {"id": 42}},
+                }
+            }
+        )
+        self.assertEqual(manager.job_skips, [2])
+        self.assertEqual(telegram.callback_answers[-1], ("callback-skip-job", "Пропускаю #2"))
+
     def test_rerun_button_repeats_last_submitted_list(self) -> None:
         telegram = FakeTelegram()
         manager = FakeManager()
@@ -454,6 +499,8 @@ class ConfigTests(unittest.TestCase):
 
         self.assertEqual(config.telegram_bot_token, "123:token")
         self.assertEqual(config.github_token, "")
+        self.assertEqual(config.scan_workers, 1)
+        self.assertEqual(config.trufflehog_concurrency, 4)
         self.assertEqual(config.results_dir, BASE_DIR / "results")
         self.assertEqual(config.state_dir, BASE_DIR / "state")
         self.assertFalse(hasattr(config, "allowed_chat_ids"))
@@ -480,6 +527,8 @@ class ConfigTests(unittest.TestCase):
             "TELEGRAM_BOT_TOKEN": "123:token",
             "GITHUB_TOKEN": "github-token",
             "SCAN_TIMEOUT_SECONDS": "600",
+            "SCAN_WORKERS": "3",
+            "TRUFFLEHOG_CONCURRENCY": "2",
             "TRUFFLEHOG_BIN": "custom-trufflehog",
             "RESULTS_DIR": "host-results",
             "STATE_DIR": "host-state",
@@ -494,6 +543,8 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.telegram_bot_token, "123:token")
         self.assertEqual(config.github_token, "github-token")
         self.assertEqual(config.scan_timeout, 600)
+        self.assertEqual(config.scan_workers, 3)
+        self.assertEqual(config.trufflehog_concurrency, 2)
         self.assertEqual(config.results_dir, (BASE_DIR / "host-results").resolve())
         self.assertEqual(config.state_dir, (BASE_DIR / "host-state").resolve())
 
@@ -533,6 +584,21 @@ class ConfigTests(unittest.TestCase):
                 load_config()
 
         self.assertIn("FINDING_EXTRA_PATH_PATTERNS", str(raised.exception))
+
+    def test_invalid_worker_configuration_is_rejected(self) -> None:
+        for name, value in (
+            ("SCAN_WORKERS", "5"),
+            ("SCAN_WORKERS", "abc"),
+            ("TRUFFLEHOG_CONCURRENCY", "33"),
+        ):
+            with self.subTest(name=name, value=value), mock.patch.dict(
+                os.environ,
+                {"TELEGRAM_BOT_TOKEN": "123:token", name: value},
+                clear=True,
+            ), mock.patch("core.config.shutil.which", return_value="/usr/bin/trufflehog"):
+                with self.assertRaises(ConfigError) as raised:
+                    load_config()
+                self.assertIn(name, str(raised.exception))
 
     def test_missing_telegram_bot_token_fails_clearly(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):

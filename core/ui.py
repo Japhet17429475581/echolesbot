@@ -107,14 +107,25 @@ def back_to_menu_keyboard() -> dict[str, Any]:
     return _keyboard([[_button("🏠 Меню", CallbackAction.MENU)]])
 
 
-def status_keyboard(running: bool) -> dict[str, Any]:
+def status_keyboard(
+    running: bool,
+    active_jobs: Sequence[tuple[int, str]] = (),
+) -> dict[str, Any]:
     if running:
-        return _keyboard(
-            [
-                [_button("🔄 Обновить", CallbackAction.STATUS), _button("🏠 Меню", CallbackAction.MENU)],
-                [_button("⏹ Отменить скан", CallbackAction.CANCEL_SCAN)],
-            ]
-        )
+        rows = [
+            [_button("🔄 Обновить", CallbackAction.STATUS), _button("🏠 Меню", CallbackAction.MENU)],
+        ]
+        for job_id, _repo_name in active_jobs:
+            rows.append(
+                [
+                    {
+                        "text": f"⏭ Пропустить #{job_id}",
+                        "callback_data": f"skip_job:{job_id}",
+                    }
+                ]
+            )
+        rows.append([_button("⏹ Отменить скан", CallbackAction.CANCEL_SCAN)])
+        return _keyboard(rows)
     return _keyboard(
         [
             [_button("📝 Ввести ссылки", CallbackAction.ENTER_LINKS)],
@@ -175,6 +186,7 @@ def format_progress_text(
     current_repo: str,
     elapsed_seconds: float,
     last_repo_count: int | None,
+    active_jobs: Sequence[tuple[int, str]] = (),
     mode: ScanMode = ScanMode.VERIFIED,
 ) -> str:
     if not running:
@@ -183,11 +195,19 @@ def format_progress_text(
             text += f"\nПоследний список: {last_repo_count} реп."
         return text
     finding_label = "Находок" if mode is ScanMode.UNVERIFIED else "Verified-находок"
+    if active_jobs:
+        active_block = "\n".join(
+            f"• #{job_id} {safe_field(repo_name, 160)}"
+            for job_id, repo_name in active_jobs
+        )
+        current_block = f"Активные репозитории:\n{active_block}"
+    else:
+        current_block = f"Текущий репозиторий: {safe_field(current_repo, 200)}"
     return (
         "⏳ Сканирование выполняется.\n"
         f"Режим: {'без проверки ключей' if mode is ScanMode.UNVERIFIED else 'verified'}\n"
         f"Прогресс: {completed}/{total}\n"
-        f"Текущий репозиторий: {safe_field(current_repo, 200)}\n"
+        f"{current_block}\n"
         f"{finding_label}: {findings}\n"
         f"Пропущено: {skipped}\n"
         f"Ошибок: {errors}\n"

@@ -25,7 +25,6 @@ from core.discovery_ui import (
     discovery_searching_text,
 )
 from core.github_discovery import (
-    MAX_DISCOVERY_LIMIT,
     DiscoveryClient,
     DiscoveryConfigError,
     DiscoveryError,
@@ -339,11 +338,11 @@ class DiscoveryFlow:
             limit = int(text.strip())
         except ValueError:
             limit = 0
-        if not 1 <= limit <= MAX_DISCOVERY_LIMIT:
+        if limit < 1:
             self._edit_or_send(
                 chat_id,
                 session.message_id,
-                f"❌ Нужно целое число от 1 до {MAX_DISCOVERY_LIMIT}.\n\n"
+                "❌ Нужно целое число больше 0.\n\n"
                 + discovery_limit_text(session.filters, awaiting_input=True),
                 discovery_limit_keyboard(),
             )
@@ -426,7 +425,11 @@ class DiscoveryFlow:
         self._edit_or_send(
             chat_id,
             message_id,
-            discovery_preview_text(result, session.mode),
+            discovery_preview_text(
+                result,
+                session.mode,
+                requested_limit=session.filters.limit,
+            ),
             discovery_preview_keyboard(len(result.candidates)),
         )
 

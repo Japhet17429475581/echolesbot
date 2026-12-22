@@ -13,6 +13,10 @@ from core.finding_filter import FindingFilter, FindingFilterConfigError
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_SCAN_TIMEOUT = 1800
 MIN_SCAN_TIMEOUT = 30
+DEFAULT_SCAN_WORKERS = 1
+MAX_SCAN_WORKERS = 4
+DEFAULT_TRUFFLEHOG_CONCURRENCY = 4
+MAX_TRUFFLEHOG_CONCURRENCY = 32
 TELEGRAM_TOKEN_ENV_NAMES = (
     "TELEGRAM_BOT_TOKEN",
     "BOT_TOKEN",
@@ -33,6 +37,8 @@ class Config:
     state_dir: Path
     scan_timeout: int
     trufflehog_bin: str
+    scan_workers: int = DEFAULT_SCAN_WORKERS
+    trufflehog_concurrency: int = DEFAULT_TRUFFLEHOG_CONCURRENCY
     finding_filter: FindingFilter = field(default_factory=FindingFilter.defaults)
 
 
@@ -80,6 +86,26 @@ def load_config(base_dir: Path = BASE_DIR) -> Config:
     if scan_timeout < MIN_SCAN_TIMEOUT:
         raise ConfigError(f"SCAN_TIMEOUT_SECONDS должен быть не меньше {MIN_SCAN_TIMEOUT}")
 
+    raw_workers = (os.getenv("SCAN_WORKERS") or str(DEFAULT_SCAN_WORKERS)).strip()
+    try:
+        scan_workers = int(raw_workers)
+    except ValueError:
+        raise ConfigError("SCAN_WORKERS должен быть целым числом") from None
+    if not 1 <= scan_workers <= MAX_SCAN_WORKERS:
+        raise ConfigError(f"SCAN_WORKERS должен быть от 1 до {MAX_SCAN_WORKERS}")
+
+    raw_concurrency = (
+        os.getenv("TRUFFLEHOG_CONCURRENCY") or str(DEFAULT_TRUFFLEHOG_CONCURRENCY)
+    ).strip()
+    try:
+        trufflehog_concurrency = int(raw_concurrency)
+    except ValueError:
+        raise ConfigError("TRUFFLEHOG_CONCURRENCY должен быть целым числом") from None
+    if not 1 <= trufflehog_concurrency <= MAX_TRUFFLEHOG_CONCURRENCY:
+        raise ConfigError(
+            f"TRUFFLEHOG_CONCURRENCY должен быть от 1 до {MAX_TRUFFLEHOG_CONCURRENCY}"
+        )
+
     trufflehog_bin = (os.getenv("TRUFFLEHOG_BIN") or "trufflehog").strip()
     if not shutil.which(trufflehog_bin):
         raise ConfigError("TruffleHog не найден в PATH (или проверьте TRUFFLEHOG_BIN)")
@@ -97,5 +123,7 @@ def load_config(base_dir: Path = BASE_DIR) -> Config:
         state_dir=_resolve_path("STATE_DIR", state_default, base_dir),
         scan_timeout=scan_timeout,
         trufflehog_bin=trufflehog_bin,
+        scan_workers=scan_workers,
+        trufflehog_concurrency=trufflehog_concurrency,
         finding_filter=finding_filter,
     )

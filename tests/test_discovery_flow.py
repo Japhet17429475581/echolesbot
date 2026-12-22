@@ -171,7 +171,7 @@ class DiscoveryFlowTests(unittest.TestCase):
         app.handle_update(_callback("discovery_preset_custom"))
         self.assertIn("keywords:", telegram.edits[-1]["text"])
 
-        app.handle_update(_message("limit: 101"))
+        app.handle_update(_message("limit: 0"))
         self.assertEqual(discovery.calls, [])
         self.assertIn("❌", telegram.edits[-1]["text"])
 
@@ -199,11 +199,11 @@ class DiscoveryFlowTests(unittest.TestCase):
 
         app.handle_update(_message("abc"))
         self.assertEqual(discovery.calls, [])
-        self.assertIn("от 1 до 100", telegram.edits[-1]["text"])
+        self.assertIn("больше 0", telegram.edits[-1]["text"])
 
-        app.handle_update(_message("12"))
+        app.handle_update(_message("300"))
         self.assertEqual(len(discovery.calls), 1)
-        self.assertEqual(discovery.calls[0].limit, 12)
+        self.assertEqual(discovery.calls[0].limit, 300)
 
     def test_search_error_can_be_retried(self) -> None:
         app, telegram, _, discovery = self._app()

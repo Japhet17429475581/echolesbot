@@ -15,7 +15,7 @@ from core.repo_list import GitHubRepo, parse_github_repo
 
 
 DEFAULT_DISCOVERY_LIMIT = 10
-MAX_DISCOVERY_LIMIT = 100
+MAX_GITHUB_SEARCH_RESULTS = 1000
 MAX_QUERY_LENGTH = 256
 MAX_TOPICS = 5
 SEARCH_URL = "https://api.github.com/search/repositories"
@@ -127,8 +127,8 @@ def _validate_range(name: str, minimum: int | None, maximum: int | None) -> None
 def validate_filters(filters: RepoSearchFilters) -> None:
     if not isinstance(filters.limit, int) or isinstance(filters.limit, bool):
         raise DiscoveryConfigError("limit должен быть целым числом")
-    if not 1 <= filters.limit <= MAX_DISCOVERY_LIMIT:
-        raise DiscoveryConfigError(f"limit должен быть от 1 до {MAX_DISCOVERY_LIMIT}")
+    if filters.limit < 1:
+        raise DiscoveryConfigError("limit должен быть больше 0")
 
     keywords = " ".join(filters.keywords.split())
     if len(keywords) > 120:
@@ -511,6 +511,7 @@ class GitHubDiscoveryClient:
         seen = {item.strip().casefold() for item in (exclude or set()) if item.strip()}
         candidates: list[RepoSearchCandidate] = []
         total_count = 0
+        target_limit = min(filters.limit, MAX_GITHUB_SEARCH_RESULTS)
 
         for page in range(1, MAX_SEARCH_PAGES + 1):
             try:
@@ -534,10 +535,10 @@ class GitHubDiscoveryClient:
                     continue
                 seen.add(key)
                 candidates.append(candidate)
-                if len(candidates) >= filters.limit:
+                if len(candidates) >= target_limit:
                     break
 
-            if len(candidates) >= filters.limit or len(raw_items) < SEARCH_PAGE_SIZE:
+            if len(candidates) >= target_limit or len(raw_items) < SEARCH_PAGE_SIZE:
                 break
 
         return DiscoveryResult(

@@ -74,7 +74,7 @@ class SearchQueryTests(unittest.TestCase):
         with self.assertRaises(DiscoveryConfigError):
             RepoSearchFilters(keywords="stars:100")
         with self.assertRaises(DiscoveryConfigError):
-            RepoSearchFilters(limit=101)
+            RepoSearchFilters(limit=0)
         with self.assertRaises(DiscoveryConfigError):
             build_search_query(
                 RepoSearchFilters(include_forks=False, include_archived=True, public_only=False)
@@ -222,6 +222,28 @@ class GitHubDiscoveryClientTests(unittest.TestCase):
             [candidate.repo.full_name for candidate in result.candidates],
             ["acme/new-one", "acme/new-two"],
         )
+
+    def test_limit_above_1000_scans_all_available_github_results(self) -> None:
+        pages: list[int] = []
+
+        def requester(url, **kwargs):
+            page = kwargs["params"]["page"]
+            pages.append(page)
+            items = [
+                {
+                    "html_url": f"https://github.com/acme/repo-{page}-{index}",
+                    "stargazers_count": 1,
+                }
+                for index in range(100)
+            ]
+            return FakeResponse(200, {"total_count": 5000, "items": items})
+
+        client = GitHubDiscoveryClient(requester=requester)
+        result = client.search(RepoSearchFilters(limit=5000))
+
+        self.assertEqual(pages, list(range(1, 11)))
+        self.assertEqual(len(result.candidates), 1000)
+        self.assertEqual(result.total_count, 5000)
 
     def test_rate_limit_error_is_user_safe(self) -> None:
         def requester(url, **kwargs):

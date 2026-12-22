@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 import json
 import logging
+import queue
 import re
 import threading
 import time
@@ -70,6 +72,13 @@ class ScanProgress:
     started_at: float | None = None
 
 
+@dataclass
+class ScanJob:
+    index: int
+    repo: GitHubRepo
+    stop_event: threading.Event = field(default_factory=threading.Event)
+
+
 class ScanManager:
     def __init__(
         self,
@@ -83,9 +92,7 @@ class ScanManager:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._cancel_event = threading.Event()
-        self._skip_event = threading.Event()
-        self._stop_current_event = threading.Event()
-        self._current_repo_active = False
+        self._active_jobs: dict[int, ScanJob] = {}
         self._progress = ScanProgress()
 
     def start(
@@ -105,25 +112,26 @@ class ScanManager:
         if not unique_repos:
             return False
 
+        jobs = tuple(
+            ScanJob(index=index, repo=repo)
+            for index, repo in enumerate(unique_repos, start=1)
+        )
+
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
             cancel_event = threading.Event()
-            skip_event = threading.Event()
-            stop_current_event = threading.Event()
             self._cancel_event = cancel_event
-            self._skip_event = skip_event
-            self._stop_current_event = stop_current_event
-            self._current_repo_active = False
+            self._active_jobs = {}
             self._progress = ScanProgress(
                 running=True,
                 mode=mode,
-                total=len(unique_repos),
+                total=len(jobs),
                 started_at=time.monotonic(),
             )
             self._thread = threading.Thread(
                 target=self._run,
-                args=(tuple(unique_repos), chat_id, mode, cancel_event, skip_event, stop_current_event),
+                args=(jobs, chat_id, mode, cancel_event),
                 name="githawk-scanner",
                 daemon=True,
             )
@@ -139,23 +147,52 @@ class ScanManager:
             ):
                 return False
             self._cancel_event.set()
-            self._stop_current_event.set()
+            for job in self._active_jobs.values():
+                job.stop_event.set()
             return True
 
-    def skip_current(self) -> bool:
+    def skip_job(self, job_id: int) -> bool:
         with self._lock:
             if (
                 not self._progress.running
-                or not self._current_repo_active
                 or self._thread is None
                 or not self._thread.is_alive()
                 or self._cancel_event.is_set()
-                or self._skip_event.is_set()
             ):
                 return False
-            self._skip_event.set()
-            self._stop_current_event.set()
+            job = self._active_jobs.get(job_id)
+            if job is None or job.stop_event.is_set():
+                return False
+            job.stop_event.set()
             return True
+
+    def skip_current(self) -> str | None:
+        """Request skipping of the oldest currently active repository."""
+        with self._lock:
+            if (
+                not self._progress.running
+                or self._thread is None
+                or not self._thread.is_alive()
+                or self._cancel_event.is_set()
+            ):
+                return None
+            active = [
+                job
+                for job in self._active_jobs.values()
+                if not job.stop_event.is_set()
+            ]
+            if not active:
+                return None
+            job = min(active, key=lambda item: item.index)
+            job.stop_event.set()
+            return job.repo.full_name
+
+    def active_jobs(self) -> tuple[tuple[int, str], ...]:
+        with self._lock:
+            return tuple(
+                (job_id, job.repo.full_name)
+                for job_id, job in sorted(self._active_jobs.items())
+            )
 
     def is_running(self) -> bool:
         with self._lock:
@@ -175,24 +212,70 @@ class ScanManager:
         with self._lock:
             self._progress = replace(self._progress, **changes)
 
-    def _begin_repo(self, repo: GitHubRepo) -> None:
-        with self._lock:
-            self._current_repo_active = True
-            self._progress = replace(self._progress, current_repo=repo.full_name)
+    def _sync_current_repo_locked(self) -> None:
+        current = ""
+        if self._active_jobs:
+            first = min(self._active_jobs.values(), key=lambda job: job.index)
+            current = first.repo.full_name
+        self._progress = replace(self._progress, current_repo=current)
 
-    def _finish_repo_activity(self) -> None:
+    def _mark_job_active(self, job: ScanJob) -> None:
         with self._lock:
-            self._current_repo_active = False
-            self._progress = replace(self._progress, current_repo="")
+            self._active_jobs[job.index] = job
+            self._sync_current_repo_locked()
+
+    def _mark_job_finished(self, job: ScanJob) -> None:
+        with self._lock:
+            self._active_jobs.pop(job.index, None)
+            self._sync_current_repo_locked()
+
+    def _execute_job(
+        self,
+        job: ScanJob,
+        mode: ScanMode,
+        results_queue: queue.Queue[tuple[ScanJob, RepoScanResult | None, str | None]],
+    ) -> None:
+        LOGGER.info("Scanning %s", job.repo.full_name)
+        try:
+            result = self._scanner(
+                repo=job.repo,
+                output_dir=self._config.results_dir,
+                github_token=self._config.github_token,
+                timeout=self._config.scan_timeout,
+                trufflehog_bin=self._config.trufflehog_bin,
+                mode=mode,
+                finding_filter=self._config.finding_filter,
+                trufflehog_concurrency=self._config.trufflehog_concurrency,
+                cancel_event=job.stop_event,
+            )
+        except Exception as exc:
+            results_queue.put((job, None, type(exc).__name__))
+        else:
+            results_queue.put((job, result, None))
+
+    def _send_report(
+        self,
+        chat_id: str,
+        job: ScanJob,
+        result: RepoScanResult,
+        mode: ScanMode,
+    ) -> None:
+        filename = report_filename(job.repo, job.index)
+        report = build_telegram_report(job.repo, result, mode, job.index)
+        content = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+        caption = (
+            f"{filename} · {job.repo.full_name} · "
+            f"находок: {len(result.findings)} · статус: {result.status}"
+        )
+        if not self._telegram.send_document(chat_id, filename, content, caption=caption):
+            LOGGER.warning("Could not send JSON report for %s", job.repo.full_name)
 
     def _run(
         self,
-        repos: tuple[GitHubRepo, ...],
+        jobs: tuple[ScanJob, ...],
         chat_id: str,
         mode: ScanMode,
         cancel_event: threading.Event,
-        skip_event: threading.Event,
-        stop_current_event: threading.Event,
     ) -> None:
         started = time.monotonic()
         errors: list[str] = []
@@ -200,63 +283,81 @@ class ScanManager:
         skipped_count = 0
         findings_count = 0
         cancelled = False
+        results_queue: queue.Queue[
+            tuple[ScanJob, RepoScanResult | None, str | None]
+        ] = queue.Queue()
+        worker_count = min(self._config.scan_workers, len(jobs))
+        executor = ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="githawk-worker",
+        )
+        futures: dict[int, Future[None]] = {}
+        job_iterator = iter(jobs)
+
+        def submit_next() -> bool:
+            if cancel_event.is_set():
+                return False
+            try:
+                job = next(job_iterator)
+            except StopIteration:
+                return False
+            with self._lock:
+                if cancel_event.is_set():
+                    return False
+                self._active_jobs[job.index] = job
+                self._sync_current_repo_locked()
+            futures[job.index] = executor.submit(self._execute_job, job, mode, results_queue)
+            return True
 
         try:
-            for index, repo in enumerate(repos, start=1):
-                if cancel_event.is_set():
-                    cancelled = True
+            for _ in range(worker_count):
+                if not submit_next():
                     break
 
-                self._begin_repo(repo)
-                LOGGER.info("Scanning %s (%d/%d)", repo.full_name, index, len(repos))
+            while futures:
+                if cancel_event.is_set():
+                    cancelled = True
+                    with self._lock:
+                        for active_job in self._active_jobs.values():
+                            active_job.stop_event.set()
+
                 try:
-                    result: RepoScanResult = self._scanner(
-                        repo=repo,
-                        output_dir=self._config.results_dir,
-                        github_token=self._config.github_token,
-                        timeout=self._config.scan_timeout,
-                        trufflehog_bin=self._config.trufflehog_bin,
-                        mode=mode,
-                        finding_filter=self._config.finding_filter,
-                        cancel_event=stop_current_event,
-                    )
-                except Exception as exc:
-                    self._finish_repo_activity()
-                    if cancel_event.is_set():
-                        cancelled = True
-                        break
-                    if skip_event.is_set():
-                        skip_event.clear()
-                        stop_current_event.clear()
-                        skipped_count += 1
-                        self._update_progress(skipped=skipped_count)
-                        continue
-                    LOGGER.error("Repository scan failed for %s (%s)", repo.full_name, type(exc).__name__)
-                    errors.append(f"{repo.full_name}: внутренняя ошибка сканирования")
-                    completed += 1
-                    self._update_progress(completed=completed, errors=len(errors))
+                    job, result, error_type = results_queue.get(timeout=0.1)
+                except queue.Empty:
                     continue
-                finally:
-                    if self._current_repo_active:
-                        self._finish_repo_activity()
+
+                futures.pop(job.index, None)
+                self._mark_job_finished(job)
 
                 if cancel_event.is_set():
                     cancelled = True
-                    break
-                if skip_event.is_set():
-                    skip_event.clear()
-                    stop_current_event.clear()
+                    continue
+                if job.stop_event.is_set():
                     skipped_count += 1
                     self._update_progress(skipped=skipped_count)
+                    submit_next()
                     continue
-                if result.status == "cancelled":
-                    cancelled = True
-                    break
+                if error_type is not None:
+                    LOGGER.error(
+                        "Repository scan failed for %s (%s)",
+                        job.repo.full_name,
+                        error_type,
+                    )
+                    errors.append(f"{job.repo.full_name}: внутренняя ошибка сканирования")
+                    completed += 1
+                    self._update_progress(completed=completed, errors=len(errors))
+                    submit_next()
+                    continue
+                if result is None or result.status == "cancelled":
+                    skipped_count += 1
+                    self._update_progress(skipped=skipped_count)
+                    submit_next()
+                    continue
 
                 findings_count += len(result.findings)
                 completed += 1
                 if result.status != "ok":
-                    errors.append(f"{repo.full_name}: {result.error or result.status}")
+                    errors.append(f"{job.repo.full_name}: {result.error or result.status}")
 
                 self._update_progress(
                     completed=completed,
@@ -265,24 +366,20 @@ class ScanManager:
                 )
 
                 if result.findings:
-                    filename = report_filename(repo, index)
-                    report = build_telegram_report(repo, result, mode, index)
-                    content = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
-                    caption = (
-                        f"{filename} · {repo.full_name} · "
-                        f"находок: {len(result.findings)} · статус: {result.status}"
-                    )
-                    if not self._telegram.send_document(
-                        chat_id,
-                        filename,
-                        content,
-                        caption=caption,
-                    ):
-                        LOGGER.warning("Could not send JSON report for %s", repo.full_name)
+                    self._send_report(chat_id, job, result, mode)
+                submit_next()
         except Exception as exc:
-            LOGGER.error("Scan worker failed unexpectedly (%s)", type(exc).__name__)
-            errors.append("сканер: непредвиденная ошибка")
+            LOGGER.error("Scan controller failed unexpectedly (%s)", type(exc).__name__)
+            errors.append("планировщик: непредвиденная ошибка")
+            cancel_event.set()
+            with self._lock:
+                for active_job in self._active_jobs.values():
+                    active_job.stop_event.set()
         finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+            cancelled = cancelled or cancel_event.is_set()
+            with self._lock:
+                self._active_jobs = {}
             elapsed = time.monotonic() - started
             self._update_progress(
                 running=False,
@@ -294,7 +391,7 @@ class ScanManager:
                 current_repo="",
             )
             summary = format_scan_summary(
-                total=len(repos),
+                total=len(jobs),
                 completed=completed,
                 skipped=skipped_count,
                 findings=findings_count,

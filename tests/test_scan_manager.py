@@ -46,7 +46,12 @@ class FakeTelegram:
 
 
 class ScanManagerTests(unittest.TestCase):
-    def _config(self, temp_dir: str) -> Config:
+    def _config(
+        self,
+        temp_dir: str,
+        scan_workers: int = 1,
+        trufflehog_concurrency: int = 4,
+    ) -> Config:
         root = Path(temp_dir)
         return Config(
             telegram_bot_token="unused",
@@ -55,6 +60,8 @@ class ScanManagerTests(unittest.TestCase):
             state_dir=root / "state",
             scan_timeout=77,
             trufflehog_bin="custom-trufflehog",
+            scan_workers=scan_workers,
+            trufflehog_concurrency=trufflehog_concurrency,
         )
 
     def test_scan_reports_findings_errors_and_final_progress(self) -> None:
@@ -101,6 +108,7 @@ class ScanManagerTests(unittest.TestCase):
                 self.assertEqual(call["timeout"], 77)
                 self.assertEqual(call["trufflehog_bin"], "custom-trufflehog")
                 self.assertEqual(call["mode"], ScanMode.VERIFIED)
+                self.assertEqual(call["trufflehog_concurrency"], 4)
                 self.assertIsNotNone(call["cancel_event"])
 
             self.assertEqual(len(telegram.messages), 1)
@@ -141,6 +149,94 @@ class ScanManagerTests(unittest.TestCase):
             self.assertEqual(calls, ["Acme/Repo"])
             self.assertEqual(manager.progress().total, 1)
             self.assertEqual(manager.progress().completed, 1)
+            self.assertEqual(telegram.documents, [])
+
+    def test_parallel_workers_scan_multiple_repositories(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = self._config(temp_dir, scan_workers=2)
+            telegram = FakeTelegram()
+            repos = [
+                GitHubRepo("acme", f"repo-{index}", f"https://github.com/acme/repo-{index}")
+                for index in range(1, 4)
+            ]
+            started: list[str] = []
+            lock = threading.Lock()
+            two_started = threading.Event()
+            release = threading.Event()
+
+            def parallel_scanner(**kwargs):
+                repo = kwargs["repo"]
+                with lock:
+                    started.append(repo.name)
+                    if len(started) >= 2:
+                        two_started.set()
+                if repo.name in {"repo-1", "repo-2"}:
+                    self.assertTrue(release.wait(timeout=2))
+                return RepoScanResult(repo, "ok", (), config.results_dir / f"{repo.name}.json", None)
+
+            manager = ScanManager(config, telegram, scanner=parallel_scanner)
+            self.assertTrue(manager.start(repos, "42"))
+            self.assertTrue(two_started.wait(timeout=1))
+            self.assertEqual({name for _job_id, name in manager.active_jobs()}, {
+                "acme/repo-1",
+                "acme/repo-2",
+            })
+
+            release.set()
+            manager.wait(timeout=4)
+
+            self.assertEqual(set(started), {"repo-1", "repo-2", "repo-3"})
+            self.assertEqual(len(started), 3)
+            progress = manager.progress()
+            self.assertEqual(progress.completed, 3)
+            self.assertEqual(progress.skipped, 0)
+            self.assertEqual(progress.errors, 0)
+            self.assertEqual(manager.active_jobs(), ())
+
+    def test_skip_job_stops_only_selected_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config = self._config(temp_dir, scan_workers=2)
+            telegram = FakeTelegram()
+            first = GitHubRepo("acme", "first", "https://github.com/acme/first")
+            second = GitHubRepo("acme", "second", "https://github.com/acme/second")
+            both_started = threading.Event()
+            release_second = threading.Event()
+            started: list[str] = []
+            lock = threading.Lock()
+
+            def selective_scanner(**kwargs):
+                repo = kwargs["repo"]
+                with lock:
+                    started.append(repo.name)
+                    if len(started) == 2:
+                        both_started.set()
+                if repo.name == "first":
+                    stopped = kwargs["cancel_event"].wait(timeout=2)
+                    self.assertTrue(stopped)
+                    return RepoScanResult(
+                        repo,
+                        "cancelled",
+                        (),
+                        config.results_dir / "first.json",
+                        "scan cancelled",
+                    )
+                self.assertTrue(release_second.wait(timeout=2))
+                return RepoScanResult(repo, "ok", (), config.results_dir / "second.json", None)
+
+            manager = ScanManager(config, telegram, scanner=selective_scanner)
+            manager.start([first, second], "42")
+            self.assertTrue(both_started.wait(timeout=1))
+            active = dict((name, job_id) for job_id, name in manager.active_jobs())
+            self.assertTrue(manager.skip_job(active["acme/first"]))
+            self.assertFalse(manager.skip_job(99999))
+            release_second.set()
+            manager.wait(timeout=3)
+
+            self.assertEqual(set(started), {"first", "second"})
+            progress = manager.progress()
+            self.assertFalse(progress.cancelled)
+            self.assertEqual(progress.skipped, 1)
+            self.assertEqual(progress.completed, 1)
             self.assertEqual(telegram.documents, [])
 
     def test_second_scan_is_rejected_while_first_is_running(self) -> None:

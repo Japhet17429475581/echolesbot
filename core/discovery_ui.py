@@ -6,6 +6,7 @@ from typing import Any
 
 from core.github_discovery import (
     DiscoveryResult,
+    MAX_GITHUB_SEARCH_RESULTS,
     RepoSearchCandidate,
     RepoSearchFilters,
     build_search_query,
@@ -65,14 +66,15 @@ def discovery_preset_keyboard() -> dict[str, Any]:
 def discovery_limit_text(filters: RepoSearchFilters, awaiting_input: bool = False) -> str:
     query = build_search_query(filters)
     prompt = (
-        "Введи количество репозиториев сообщением: от 1 до 100."
+        "Введи любое положительное число репозиториев сообщением."
         if awaiting_input
-        else "Сколько репозиториев взять? Допустимо от 1 до 100."
+        else "Сколько репозиториев взять? Можно ввести любое положительное число."
     )
     return (
         "🔎 Автопоиск репозиториев · шаг 3/3\n\n"
         f"Запрос: {safe_field(query, 300)}\n\n"
         + prompt
+        + f"\nGitHub Search API отдаёт до {MAX_GITHUB_SEARCH_RESULTS} результатов на один запрос."
     )
 
 
@@ -141,7 +143,11 @@ def _candidate_line(index: int, candidate: RepoSearchCandidate) -> str:
     )
 
 
-def discovery_preview_text(result: DiscoveryResult, mode: ScanMode) -> str:
+def discovery_preview_text(
+    result: DiscoveryResult,
+    mode: ScanMode,
+    requested_limit: int | None = None,
+) -> str:
     mode_label = "без проверки ключей" if mode is ScanMode.UNVERIFIED else "verified"
     lines = [
         "🔎 Результаты GitHub Search",
@@ -149,8 +155,14 @@ def discovery_preview_text(result: DiscoveryResult, mode: ScanMode) -> str:
         f"Режим сканирования: {mode_label}",
         f"Найдено GitHub: {result.total_count}",
         f"Выбрано для скана: {len(result.candidates)}",
-        "",
     ]
+    if requested_limit is not None and requested_limit != len(result.candidates):
+        lines.append(f"Запрошено пользователем: {requested_limit}")
+    if requested_limit is not None and requested_limit > MAX_GITHUB_SEARCH_RESULTS:
+        lines.append(
+            f"GitHub Search API отдаёт максимум {MAX_GITHUB_SEARCH_RESULTS} результатов на запрос."
+        )
+    lines.append("")
     if not result.candidates:
         lines.append("Подходящих новых репозиториев не найдено. Измени фильтры или повтори поиск позже.")
         return "\n".join(lines)

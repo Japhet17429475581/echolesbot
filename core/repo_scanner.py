@@ -88,6 +88,7 @@ def build_trufflehog_command(
     trufflehog_bin: str = "trufflehog",
     mode: ScanMode | str = ScanMode.VERIFIED,
     clone_path: str | None = None,
+    concurrency: int | None = None,
 ) -> list[str]:
     normalized_mode = _coerce_mode(mode)
     command = [
@@ -100,6 +101,8 @@ def build_trufflehog_command(
     ]
     if clone_path:
         command.extend(["--clone-path", clone_path])
+    if concurrency is not None:
+        command.extend(["--concurrency", str(concurrency)])
     return command
 
 
@@ -357,6 +360,7 @@ def scan_repository(
     trufflehog_bin: str = "trufflehog",
     mode: ScanMode | str = ScanMode.VERIFIED,
     finding_filter: FindingFilter | None = None,
+    trufflehog_concurrency: int | None = None,
     cancel_event: threading.Event | None = None,
     runner: ScanRunner | None = None,
 ) -> RepoScanResult:
@@ -365,7 +369,13 @@ def scan_repository(
     result_path = result_path_for(output_dir, repo)
     result_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     clone_root = tempfile.mkdtemp(prefix="githawk_clone_") if runner is None else None
-    command = build_trufflehog_command(repo.url, trufflehog_bin, normalized_mode, clone_root)
+    command = build_trufflehog_command(
+        repo.url,
+        trufflehog_bin,
+        normalized_mode,
+        clone_root,
+        trufflehog_concurrency,
+    )
     env = _child_environment(github_token)
     status: ScanStatus = "ok"
     error: str | None = None
