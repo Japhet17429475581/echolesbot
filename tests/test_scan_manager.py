@@ -104,10 +104,10 @@ class ScanManagerTests(unittest.TestCase):
                 self.assertIsNotNone(call["cancel_event"])
 
             self.assertEqual(len(telegram.messages), 1)
-            self.assertEqual([doc["filename"] for doc in telegram.documents], [
-                "acme__ok_1.json",
-                "acme__bad_2.json",
-            ])
+            self.assertEqual(
+                [doc["filename"] for doc in telegram.documents],
+                ["acme__ok_1.json"],
+            )
             ok_report = json.loads(telegram.documents[0]["content"].decode("utf-8"))
             self.assertEqual(ok_report["repository"], "https://github.com/acme/ok")
             self.assertEqual(ok_report["report_number"], 1)
@@ -116,12 +116,6 @@ class ScanManagerTests(unittest.TestCase):
             self.assertEqual(ok_report["finding_count"], 1)
             self.assertEqual(ok_report["findings"][0]["secret"], "FULL-SECRET-VALUE-0123456789")
             self.assertEqual(ok_report["findings"][0]["verification"], "verified")
-            bad_report = json.loads(telegram.documents[1]["content"].decode("utf-8"))
-            self.assertEqual(bad_report["report_number"], 2)
-            self.assertEqual(bad_report["status"], "error")
-            self.assertEqual(bad_report["finding_count"], 0)
-            self.assertEqual(bad_report["error"], "trufflehog exited with code 1")
-
             summary = telegram.messages[-1]
             self.assertIn("2/2", summary["text"])
             self.assertIn("acme/bad: trufflehog exited with code 1", summary["text"])
@@ -147,7 +141,7 @@ class ScanManagerTests(unittest.TestCase):
             self.assertEqual(calls, ["Acme/Repo"])
             self.assertEqual(manager.progress().total, 1)
             self.assertEqual(manager.progress().completed, 1)
-            self.assertEqual([doc["filename"] for doc in telegram.documents], ["Acme__Repo_1.json"])
+            self.assertEqual(telegram.documents, [])
 
     def test_second_scan_is_rejected_while_first_is_running(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -289,7 +283,7 @@ class ScanManagerTests(unittest.TestCase):
             self.assertEqual(progress.skipped, 1)
             self.assertEqual(progress.completed, 1)
             self.assertEqual(progress.total, 2)
-            self.assertEqual([doc["filename"] for doc in telegram.documents], ["acme__second_2.json"])
+            self.assertEqual(telegram.documents, [])
             summary = telegram.messages[-1]["text"]
             self.assertIn("Пропущено репозиториев: 1", summary)
             self.assertEqual(telegram.messages[-1]["reply_markup"], finished_reply_keyboard())

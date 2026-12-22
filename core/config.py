@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import shutil
+
+from core.finding_filter import FindingFilter, FindingFilterConfigError
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -31,6 +33,7 @@ class Config:
     state_dir: Path
     scan_timeout: int
     trufflehog_bin: str
+    finding_filter: FindingFilter = field(default_factory=FindingFilter.defaults)
 
 
 def _first_env(names: tuple[str, ...]) -> str:
@@ -81,6 +84,11 @@ def load_config(base_dir: Path = BASE_DIR) -> Config:
     if not shutil.which(trufflehog_bin):
         raise ConfigError("TruffleHog не найден в PATH (или проверьте TRUFFLEHOG_BIN)")
 
+    try:
+        finding_filter = FindingFilter.from_env()
+    except FindingFilterConfigError as exc:
+        raise ConfigError(str(exc)) from None
+
     results_default, state_default = _default_data_paths(base_dir)
     return Config(
         telegram_bot_token=telegram_token,
@@ -89,4 +97,5 @@ def load_config(base_dir: Path = BASE_DIR) -> Config:
         state_dir=_resolve_path("STATE_DIR", state_default, base_dir),
         scan_timeout=scan_timeout,
         trufflehog_bin=trufflehog_bin,
+        finding_filter=finding_filter,
     )

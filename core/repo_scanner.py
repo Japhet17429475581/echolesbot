@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any, Callable, Literal
 
+from core.finding_filter import FindingFilter
 from core.repo_list import GitHubRepo
 from core.storage import write_json_atomic
 from utils.secrets import mask_secret
@@ -181,7 +182,11 @@ def _raw_secret(item: dict[str, Any]) -> str:
     return ""
 
 
-def parse_findings(stdout: str, mode: ScanMode | str = ScanMode.VERIFIED) -> list[dict[str, Any]]:
+def parse_findings(
+    stdout: str,
+    mode: ScanMode | str = ScanMode.VERIFIED,
+    finding_filter: FindingFilter | None = None,
+) -> list[dict[str, Any]]:
     """Parse TruffleHog NDJSON for the selected mode.
 
     Internal findings retain the full secret for Telegram alerts. The report
@@ -226,6 +231,8 @@ def parse_findings(stdout: str, mode: ScanMode | str = ScanMode.VERIFIED) -> lis
             "masked_secret": mask_secret(secret),
             "verification": verification,
         }
+        if finding_filter is not None and finding_filter.should_skip(finding):
+            continue
         dedupe_key = (
             finding["detector"],
             finding["file"],
@@ -349,6 +356,7 @@ def scan_repository(
     timeout: int = 1800,
     trufflehog_bin: str = "trufflehog",
     mode: ScanMode | str = ScanMode.VERIFIED,
+    finding_filter: FindingFilter | None = None,
     cancel_event: threading.Event | None = None,
     runner: ScanRunner | None = None,
 ) -> RepoScanResult:
@@ -402,7 +410,12 @@ def scan_repository(
         if clone_root is not None:
             shutil.rmtree(clone_root, ignore_errors=True)
 
-    findings = parse_findings(stdout, normalized_mode) if status == "ok" else []
+    active_filter = finding_filter if finding_filter is not None else FindingFilter.defaults()
+    findings = (
+        parse_findings(stdout, normalized_mode, active_filter)
+        if status == "ok"
+        else []
+    )
     payload = {
         "repository": repo.url,
         "scanned_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),

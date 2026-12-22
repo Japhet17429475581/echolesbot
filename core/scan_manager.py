@@ -217,6 +217,7 @@ class ScanManager:
                         timeout=self._config.scan_timeout,
                         trufflehog_bin=self._config.trufflehog_bin,
                         mode=mode,
+                        finding_filter=self._config.finding_filter,
                         cancel_event=stop_current_event,
                     )
                 except Exception as exc:
@@ -263,20 +264,21 @@ class ScanManager:
                     errors=len(errors),
                 )
 
-                filename = report_filename(repo, index)
-                report = build_telegram_report(repo, result, mode, index)
-                content = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
-                caption = (
-                    f"{filename} · {repo.full_name} · "
-                    f"находок: {len(result.findings)} · статус: {result.status}"
-                )
-                if not self._telegram.send_document(
-                    chat_id,
-                    filename,
-                    content,
-                    caption=caption,
-                ):
-                    LOGGER.warning("Could not send JSON report for %s", repo.full_name)
+                if result.findings:
+                    filename = report_filename(repo, index)
+                    report = build_telegram_report(repo, result, mode, index)
+                    content = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+                    caption = (
+                        f"{filename} · {repo.full_name} · "
+                        f"находок: {len(result.findings)} · статус: {result.status}"
+                    )
+                    if not self._telegram.send_document(
+                        chat_id,
+                        filename,
+                        content,
+                        caption=caption,
+                    ):
+                        LOGGER.warning("Could not send JSON report for %s", repo.full_name)
         except Exception as exc:
             LOGGER.error("Scan worker failed unexpectedly (%s)", type(exc).__name__)
             errors.append("сканер: непредвиденная ошибка")

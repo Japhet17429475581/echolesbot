@@ -497,6 +497,43 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.results_dir, (BASE_DIR / "host-results").resolve())
         self.assertEqual(config.state_dir, (BASE_DIR / "host-state").resolve())
 
+    def test_finding_filter_is_loaded_from_environment(self) -> None:
+        env = {
+            "TELEGRAM_BOT_TOKEN": "123:token",
+            "FINDING_EXTRA_EXCLUDE_DETECTORS": "URI",
+            "FINDING_EXTRA_PATH_PATTERNS": r"generated/",
+        }
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "core.config.shutil.which", return_value="/usr/bin/trufflehog"
+        ):
+            config = load_config()
+
+        self.assertTrue(
+            config.finding_filter.should_skip(
+                {"detector": "URI", "file": "src/a.py", "secret": "value"}
+            )
+        )
+        self.assertTrue(
+            config.finding_filter.should_skip(
+                {"detector": "AWS", "file": "generated/key.txt", "secret": "value"}
+            )
+        )
+
+    def test_invalid_finding_filter_regex_is_rejected(self) -> None:
+        env = {
+            "TELEGRAM_BOT_TOKEN": "123:token",
+            "FINDING_EXTRA_PATH_PATTERNS": "[",
+        }
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch(
+            "core.config.shutil.which", return_value="/usr/bin/trufflehog"
+        ):
+            with self.assertRaises(ConfigError) as raised:
+                load_config()
+
+        self.assertIn("FINDING_EXTRA_PATH_PATTERNS", str(raised.exception))
+
     def test_missing_telegram_bot_token_fails_clearly(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(ConfigError) as raised:

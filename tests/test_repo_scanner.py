@@ -26,7 +26,7 @@ REPO = GitHubRepo(
     name="widgets",
     url="https://github.com/acme/widgets",
 )
-RAW_SECRET = "UNIT-TEST-SECRET-0123456789"
+RAW_SECRET = "UNIT-LIVE-LOOKING-0123456789"
 UNVERIFIED_SECRET = "UNVERIFIED-VALUE-SHOULD-NOT-LEAK"
 LOB_SECRET = "LOB-VALUE-SHOULD-NOT-LEAK-EITHER"
 
@@ -37,7 +37,7 @@ def _json_line(item: dict) -> str:
 
 class SecretMaskingTests(unittest.TestCase):
     def test_long_secret_reveals_only_first_eight_characters(self) -> None:
-        self.assertEqual(mask_secret(RAW_SECRET), "UNIT-TES...")
+        self.assertEqual(mask_secret(RAW_SECRET), "UNIT-LIV...")
 
     def test_short_secret_is_not_disclosed(self) -> None:
         self.assertEqual(mask_secret("12345678"), "[redacted]")
@@ -104,7 +104,7 @@ class TruffleHogOutputTests(unittest.TestCase):
         self.assertEqual(findings[0]["line"], 12)
         self.assertEqual(findings[0]["commit"], "a" * 40)
         self.assertEqual(findings[0]["secret"], RAW_SECRET)
-        self.assertEqual(findings[0]["masked_secret"], "UNIT-TES...")
+        self.assertEqual(findings[0]["masked_secret"], "UNIT-LIV...")
         self.assertEqual(findings[0]["verification"], "verified")
         self.assertNotIn(UNVERIFIED_SECRET, json.dumps(findings))
         self.assertNotIn(LOB_SECRET, json.dumps(findings))
@@ -246,7 +246,7 @@ class TruffleHogCommandTests(unittest.TestCase):
             self.assertEqual(payload["verified_count"], 1)
             self.assertEqual(payload["finding_count"], 1)
             self.assertEqual(payload["mode"], "verified")
-            self.assertEqual(payload["findings"][0]["masked_secret"], "UNIT-TES...")
+            self.assertEqual(payload["findings"][0]["masked_secret"], "UNIT-LIV...")
             self.assertEqual(result.findings[0]["secret"], RAW_SECRET)
             self.assertNotIn(RAW_SECRET, result_text)
             self.assertNotIn("Raw", payload["findings"][0])
@@ -287,7 +287,7 @@ class TruffleHogCommandTests(unittest.TestCase):
         self.assertEqual(payload["mode"], "unverified")
         self.assertEqual(payload["finding_count"], 1)
         self.assertEqual(payload["verified_count"], 0)
-        self.assertEqual(payload["findings"][0]["masked_secret"], "UNIT-TES...")
+        self.assertEqual(payload["findings"][0]["masked_secret"], "UNIT-LIV...")
         self.assertEqual(payload["findings"][0]["verification"], "unverified")
         self.assertEqual(result.findings[0]["secret"], RAW_SECRET)
 
@@ -309,6 +309,87 @@ class TruffleHogCommandTests(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.findings, ())
         self.assertNotIn("GITHUB_TOKEN", captured["kwargs"]["env"])
+
+    def test_scan_filters_test_mock_and_placeholder_findings(self) -> None:
+        stdout = "\n".join(
+            [
+                _json_line(
+                    {
+                        "SourceMetadata": {
+                            "Data": {"Git": {"commit": "a" * 40, "file": "src/prod.env"}}
+                        },
+                        "DetectorName": "AWS",
+                        "Verified": True,
+                        "Raw": RAW_SECRET,
+                    }
+                ),
+                _json_line(
+                    {
+                        "SourceMetadata": {
+                            "Data": {"Git": {"commit": "b" * 40, "file": "tests/test_auth.py"}}
+                        },
+                        "DetectorName": "Generic",
+                        "Verified": True,
+                        "Raw": "LIVE-LOOKING-VALUE-IN-TEST-PATH-0123456789",
+                    }
+                ),
+                _json_line(
+                    {
+                        "SourceMetadata": {
+                            "Data": {"Git": {"commit": "c" * 40, "file": "src/app.py"}}
+                        },
+                        "DetectorName": "GitHub",
+                        "Verified": True,
+                        "Raw": "ghp_TestOnlyNotARealToken1234567890ABCDE",
+                    }
+                ),
+            ]
+        )
+
+        def fake_runner(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = scan_repository(
+                REPO,
+                output_dir=temp_dir,
+                github_token="",
+                runner=fake_runner,
+            )
+            payload = json.loads(result.result_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(len(result.findings), 1)
+        self.assertEqual(result.findings[0]["file"], "src/prod.env")
+        self.assertEqual(payload["finding_count"], 1)
+        self.assertEqual([finding["file"] for finding in payload["findings"]], ["src/prod.env"])
+
+    def test_scan_with_only_filtered_findings_writes_empty_report(self) -> None:
+        stdout = _json_line(
+            {
+                "SourceMetadata": {
+                    "Data": {"Git": {"commit": "d" * 40, "file": "src/mock_server.py"}}
+                },
+                "DetectorName": "Generic",
+                "Verified": True,
+                "Raw": "mock-value-0123456789",
+            }
+        )
+
+        def fake_runner(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            result = scan_repository(
+                REPO,
+                output_dir=temp_dir,
+                github_token="",
+                runner=fake_runner,
+            )
+            payload = json.loads(result.result_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(result.findings, ())
+        self.assertEqual(payload["finding_count"], 0)
+        self.assertEqual(payload["findings"], [])
 
     def test_nonzero_exit_is_saved_without_stdout_or_stderr(self) -> None:
         def failing_runner(command, **kwargs):
